@@ -287,7 +287,7 @@ data:
         if not isinstance(claims, dict):
             return {}
         return {
-            "user_id": claims.get(USER_ID_CLAIM) or claims.get("sub"),
+            "user_id": claims.get(USER_ID_CLAIM) or claims.get("suncoast_identity_id") or claims.get("sub"),
             "user_email": claims.get(USER_EMAIL_CLAIM) or claims.get("email"),
             "user_username": claims.get(USER_USERNAME_CLAIM) or claims.get("preferred_username"),
             "user_issuer": claims.get("iss"),

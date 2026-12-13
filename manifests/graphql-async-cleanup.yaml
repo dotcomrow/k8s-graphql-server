@@ -151,16 +151,15 @@ spec:
 
                   echo "Marked ${total_expired} expired operation(s) in graphql.client_async_messages in ${batch_num} batch(es)"
 
-                  # Signal answer receipts are transient snapshots. The user's
-                  # OpenWebUI chat remains the durable history.
-                  purged="$(psql_with_retry "WITH expired_signal AS (
+                  # Protected operation receipts are transient. Domain services own durable results.
+                  purged="$(psql_with_retry "WITH expired_protected AS (
                     SELECT id FROM graphql.client_async_messages
-                    WHERE request_kafka_topic IN ('signal.preview.answers.requests.v1', 'signal.production.answers.requests.v1')
+                    WHERE metadata ? 'graphql_protected_reply_topic_v1'
                       AND expires_at < NOW()
                     ORDER BY expires_at, id LIMIT ${batch_size}
                   ), dropped AS (
                     DELETE FROM graphql.client_async_messages
-                    WHERE id IN (SELECT id FROM expired_signal)
+                    WHERE id IN (SELECT id FROM expired_protected)
                     RETURNING 1
                   ) SELECT count(*) FROM dropped;")"
-                  echo "Removed ${purged} expired Signal answer transport receipt(s)"
+                  echo "Removed ${purged} expired protected transport receipt(s)"

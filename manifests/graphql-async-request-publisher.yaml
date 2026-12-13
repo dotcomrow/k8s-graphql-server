@@ -20,10 +20,23 @@ data:
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     import psycopg
+    from jsonschema import Draft202012Validator
 
     KAFKA_REQUEST_TOPIC = os.environ.get("KAFKA_REQUEST_TOPIC", "graphql.async.requests.v1").strip()
     KAFKA_RESPONSE_TOPIC = os.environ.get("KAFKA_RESPONSE_TOPIC", "graphql.async.responses.v1").strip()
-    SIGNAL_CHANNELS = {f"signal-{channel}-answer": channel for channel in ("preview", "production")}
+    PROTECTED_OPERATION_CONFIG = json.loads(os.environ.get("GRAPHQL_PROTECTED_OPERATION_ROUTES", "{}"))
+    PROTECTED_ROUTES = PROTECTED_OPERATION_CONFIG.get("routes", {})
+    PAYLOAD_SCHEMAS = {
+      handler: Draft202012Validator({"$defs": PROTECTED_OPERATION_CONFIG.get("schemas", {}), **route["payload_schema"]})
+      for handler, route in PROTECTED_ROUTES.items()
+    }
+
+    protected_topic_pairs = [(route["request_topic"], route["response_topic"]) for route in PROTECTED_ROUTES.values()]
+    protected_topics = {topic for pair in protected_topic_pairs for topic in pair}
+    if len(protected_topics) != 2 * len(protected_topic_pairs) or protected_topics & {KAFKA_REQUEST_TOPIC, KAFKA_RESPONSE_TOPIC}:
+      raise RuntimeError("Protected operation topics must be unique and separate from the shared topics.")
+    for validator in PAYLOAD_SCHEMAS.values():
+      validator.check_schema(validator.schema)
 
     DB_URL_PATH = os.environ.get("DB_URL_PATH", "/vault/secrets/db-url")
 
@@ -463,27 +476,24 @@ data:
       return priority
 
 
-    def signal_answer_payload(input_data, request_headers, client_id, request_id, operation_name, channel):
+    def protected_operation_payload(input_data, request_headers, client_id, request_id, handler, operation_name, route):
       payload = input_data.get("payload")
-      if operation_name != "ask" or not isinstance(payload, dict) or set(payload) != {"workspaceId", "projectId", "question"}:
-        raise RequestError(400, "invalid Signal answer request")
+      if operation_name != route["operation"] or not PAYLOAD_SCHEMAS[handler].is_valid(payload):
+        raise RequestError(400, "invalid protected operation payload")
       try:
-        ids = [uuid.UUID(value) for value in (request_id, payload["workspaceId"], payload["projectId"])]
-        if ids[0].version != 4 or any(str(value) != raw for value, raw in zip(ids, (request_id, payload["workspaceId"], payload["projectId"]))):
+        parsed_id = uuid.UUID(request_id)
+        if parsed_id.version != 4 or str(parsed_id) != request_id:
           raise ValueError()
       except (AttributeError, ValueError, TypeError):
-        raise RequestError(400, "invalid Signal identifiers")
-      question = payload["question"]
-      if not isinstance(question, str) or not 3 <= len(question.strip()) <= 8000 or "\x00" in question:
-        raise RequestError(400, "invalid Signal question")
-      if not re.fullmatch(r"google:[A-Za-z0-9_-]{1,128}", client_id):
-        raise RequestError(403, "Signal requires a Google principal")
+        raise RequestError(400, "protected operations require a canonical UUID request ID")
+      if route.get("principal_pattern") and not re.fullmatch(route["principal_pattern"], client_id):
+        raise RequestError(403, "protected operation principal did not match its policy")
       authorization = request_headers.get("authorization")
       if not isinstance(authorization, str) or not authorization.lower().startswith("bearer "):
-        raise RequestError(403, "Signal requires an authenticated session")
+        raise RequestError(403, "protected operation requires an authenticated session")
       request = urllib.request.Request(
-        ASYNC_POLICY_URL.rsplit("/", 1)[0] + "/signal-answer",
-        data=json.dumps({"client_id": client_id, "release_channel": channel}).encode("utf-8"),
+        ASYNC_POLICY_URL.rsplit("/", 1)[0] + "/protected-operation",
+        data=json.dumps({"client_id": client_id, "handler": handler, "operation": operation_name}).encode("utf-8"),
         headers={"Authorization": authorization, "Content-Type": "application/json"},
         method="POST",
       )
@@ -492,13 +502,13 @@ data:
           allowed = json.load(response).get("allowed") is True
       except urllib.error.HTTPError as error:
         if error.code in (401, 403):
-          raise RequestError(403, "Signal application and storage memberships are required") from None
-        raise RequestError(503, "Signal authorization unavailable") from None
+          raise RequestError(403, "protected operation membership requirements were not met") from None
+        raise RequestError(503, "protected operation authorization unavailable") from None
       except Exception:
-        raise RequestError(503, "Signal authorization unavailable") from None
+        raise RequestError(503, "protected operation authorization unavailable") from None
       if not allowed:
-        raise RequestError(403, "Signal application and storage memberships are required")
-      return {**payload, "question": question.strip()}
+        raise RequestError(403, "protected operation membership requirements were not met")
+      return payload
 
 
     def build_message_spec(action_name, input_data, session_vars, request_headers):
@@ -510,14 +520,19 @@ data:
       operation_name = ensure_required_text(input_data.get("operation"), "operation")
       payload = input_data.get("payload")
       metadata = parse_optional_object(input_data.get("metadata"), "metadata")
-      signal_channel = SIGNAL_CHANNELS.get(handler_name.lower())
-      if signal_channel:
-        if normalize_role_name(session_vars.get("x-hasura-role")) != "user":
-          raise RequestError(403, "Signal requires a user session")
+      protected_route = PROTECTED_ROUTES.get(handler_name.lower())
+      if protected_route:
+        active_role = normalize_role_name(session_vars.get("x-hasura-role"))
+        if active_role not in protected_route["active_roles"]:
+          raise RequestError(403, "active role is not authorized for this protected operation")
         handler_name = handler_name.lower()
-        payload = signal_answer_payload(input_data, request_headers, client_id, request_id, operation_name, signal_channel)
-        expires_at = min(expires_at, submitted_at + timedelta(minutes=8))
-        metadata = {"operation_type": f"signal.{signal_channel}.answer", "operation_version": "1.0.0", "max_attempts": 1}
+        payload = protected_operation_payload(input_data, request_headers, client_id, request_id, handler_name, operation_name, protected_route)
+        expires_at = min(expires_at, submitted_at + timedelta(seconds=protected_route["max_queue_seconds"]))
+        metadata = {
+          "operation_type": protected_route["operation_type"],
+          "operation_version": protected_route["operation_version"],
+          "max_attempts": 1,
+        }
       else:
         required_role = resolve_required_role(input_data, metadata)
         ensure_required_role_granted(session_vars, required_role)
@@ -548,10 +563,12 @@ data:
       if str(session_vars.get("x-hasura-role") or "").strip().lower() != "service" and reply_topic != KAFKA_RESPONSE_TOPIC:
         raise RequestError(403, "custom reply_topic is restricted to the service role")
 
-      if signal_channel:
+      if protected_route:
         if not_before is not None:
-          raise RequestError(400, "Signal answers cannot be scheduled")
-        reply_topic = f"signal.{signal_channel}.answers.responses.v1"
+          raise RequestError(400, "protected operations cannot be scheduled")
+        reply_topic = protected_route["response_topic"]
+      elif any(reply_topic == route["response_topic"] for route in PROTECTED_ROUTES.values()):
+        raise RequestError(403, "protected response topics can only be selected by their configured routes")
 
       trace = {}
       traceparent = request_headers.get("traceparent")
@@ -612,9 +629,9 @@ data:
     def write_pending_record(db_url, request_id, client_id, message, expires_at, not_before, max_attempts):
       request_payload = json.dumps(message, separators=(",", ":"), ensure_ascii=False)
       route = message.get("route") if isinstance(message.get("route"), dict) else {}
-      signal_channel = SIGNAL_CHANNELS.get(route.get("handler"))
-      request_topic = f"signal.{signal_channel}.answers.requests.v1" if signal_channel else KAFKA_REQUEST_TOPIC
-      response_topic = f"signal.{signal_channel}.answers.responses.v1" if signal_channel else KAFKA_RESPONSE_TOPIC
+      protected_route = PROTECTED_ROUTES.get(route.get("handler"))
+      request_topic = protected_route["request_topic"] if protected_route else KAFKA_REQUEST_TOPIC
+      response_topic = protected_route["response_topic"] if protected_route else KAFKA_RESPONSE_TOPIC
       message_metadata = message.get("metadata") if isinstance(message.get("metadata"), dict) else {}
       metadata = json.dumps(
         {
@@ -626,6 +643,7 @@ data:
           "priority": message.get("options", {}).get("priority", "normal"),
           "max_attempts": max_attempts,
           "request_fingerprint": request_fingerprint(message),
+          **({"graphql_protected_reply_topic_v1": response_topic} if protected_route else {}),
         },
         separators=(",", ":"),
         ensure_ascii=False,
@@ -796,7 +814,7 @@ data:
             request_headers = normalize_headers(payload.get("headers"))
           if not request_headers:
             request_headers = normalize_headers(dict(self.headers))
-          # Use the actual forwarded authorization header for protected Signal admission.
+          # Use the forwarded authorization header for protected operation admission.
           request_headers["authorization"] = self.headers.get("Authorization") or request_headers.get("authorization")
           action_name = ""
           if isinstance(payload.get("action"), dict):
@@ -930,6 +948,11 @@ spec:
           ports:
             - containerPort: 8080
           env:
+            - name: GRAPHQL_PROTECTED_OPERATION_ROUTES
+              valueFrom:
+                configMapKeyRef:
+                  name: graphql-protected-operation-routes
+                  key: routes.json
             - name: PYTHONUNBUFFERED
               value: "1"
             - name: KAFKA_REQUEST_TOPIC
@@ -959,7 +982,7 @@ spec:
             - |
               set -euo pipefail
               pip install --no-cache-dir --disable-pip-version-check \
-                "psycopg[binary]>=3.1.0,<4.0.0"
+                "psycopg[binary]>=3.1.0,<4.0.0" "jsonschema>=4.22.0,<5.0.0"
               exec python /opt/config/publisher.py
           readinessProbe:
             httpGet:

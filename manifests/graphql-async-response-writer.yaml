@@ -43,10 +43,11 @@ data:
     LOG_EVERY_MESSAGES = int(os.environ.get("LOG_EVERY_MESSAGES", "100"))
     HEARTBEAT_PATH = os.environ.get("HEARTBEAT_PATH", "/tmp/health/heartbeat")
 
-    SIGNAL_REPLY_TOPICS = {
-      f"signal.{channel}.answers.requests.v1": f"signal.{channel}.answers.responses.v1"
-      for channel in ("preview", "production")
-    }
+    PROTECTED_ROUTES = json.loads(os.environ.get("GRAPHQL_PROTECTED_OPERATION_ROUTES", "{}")).get("routes", {})
+    PROTECTED_REPLY_TOPICS = {route["request_topic"]: route["response_topic"] for route in PROTECTED_ROUTES.values()}
+    protected_topics = set(PROTECTED_REPLY_TOPICS) | set(PROTECTED_REPLY_TOPICS.values())
+    if len(protected_topics) != 2 * len(PROTECTED_ROUTES) or protected_topics & {KAFKA_RESPONSE_TOPIC, KAFKA_DLQ_TOPIC}:
+      raise RuntimeError("Protected operation topics must be unique and separate from shared response topics.")
 
     RUNNING = True
 
@@ -81,6 +82,7 @@ data:
       updated_at = NOW()
     WHERE request_id = %s
       AND status NOT IN ('cancelled', 'expired')
+      AND coalesce(metadata->>'graphql_protected_reply_topic_v1', %s) = %s
     RETURNING id, request_payload, kafka_topic, attempt_count, max_attempts, status
     """
 
@@ -166,9 +168,7 @@ data:
       expires_at = COALESCE(EXCLUDED.expires_at, graphql.client_async_messages.expires_at),
       updated_at = NOW()
     WHERE graphql.client_async_messages.status NOT IN ('cancelled', 'expired')
-      AND graphql.client_async_messages.request_kafka_topic NOT IN (
-        'signal.preview.answers.requests.v1', 'signal.production.answers.requests.v1'
-      )
+      AND NOT (graphql.client_async_messages.metadata ? 'graphql_protected_reply_topic_v1')
     RETURNING id
     """
 
@@ -270,7 +270,7 @@ data:
         max_poll_records=1,
         consumer_timeout_ms=1000,
       )
-      consumer.subscribe([KAFKA_RESPONSE_TOPIC, *SIGNAL_REPLY_TOPICS.values()])
+      consumer.subscribe([KAFKA_RESPONSE_TOPIC, *PROTECTED_REPLY_TOPICS.values()])
       return consumer
 
 
@@ -356,6 +356,7 @@ data:
       metadata = payload.get("metadata")
       if not isinstance(metadata, dict):
         metadata = {}
+      metadata.pop("graphql_protected_reply_topic_v1", None)
       metadata["source_topic"] = message.topic
       metadata["source_partition"] = message.partition
       metadata["source_offset"] = message.offset
@@ -386,23 +387,22 @@ data:
       metadata = json_text(record["metadata"] or {})
 
       with conn.cursor() as cur:
-        cur.execute(
-          "SELECT client_id, request_kafka_topic, status, expires_at "
-          "FROM graphql.client_async_messages WHERE request_id = %s FOR UPDATE",
-          (record["request_id"],),
-        )
-        existing = cur.fetchone()
-        expected_signal_topic = SIGNAL_REPLY_TOPICS.get(existing[1]) if existing else None
-        if expected_signal_topic or message.topic in SIGNAL_REPLY_TOPICS.values():
+        if message.topic in PROTECTED_REPLY_TOPICS.values():
+          cur.execute(
+            "SELECT client_id, metadata->>'graphql_protected_reply_topic_v1', status, expires_at "
+            "FROM graphql.client_async_messages WHERE request_id = %s FOR UPDATE",
+            (record["request_id"],),
+          )
+          existing = cur.fetchone()
           if (
-            not expected_signal_topic or message.topic != expected_signal_topic
+            not existing or message.topic != existing[1]
             or record["client_id"] != existing[0]
             or existing[2] in ("succeeded", "failed", "cancelled", "expired", "dead-lettered")
             or not existing[3] or existing[3] <= datetime.now(timezone.utc)
             or record["status"] not in ("running", "succeeded", "failed")
           ):
-            return "ignored_signal_scope"
-          # Only admission controls retention, even when a delayed result is replayed.
+            return "ignored_protected_response"
+          # The authenticated request controls the topic and retention on replay.
           record["expires_at"] = None
         cur.execute(
           UPDATE_SQL,
@@ -417,6 +417,8 @@ data:
             record["completed_at"],
             record["expires_at"],
             record["request_id"],
+            message.topic,
+            message.topic,
           ),
         )
         updated = cur.fetchone()
@@ -634,6 +636,11 @@ spec:
           image: python:3.12-slim
           imagePullPolicy: IfNotPresent
           env:
+            - name: GRAPHQL_PROTECTED_OPERATION_ROUTES
+              valueFrom:
+                configMapKeyRef:
+                  name: graphql-protected-operation-routes
+                  key: routes.json
             - name: PYTHONUNBUFFERED
               value: "1"
             - name: KAFKA_BOOTSTRAP_SERVERS

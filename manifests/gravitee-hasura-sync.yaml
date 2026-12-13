@@ -1071,6 +1071,28 @@ data:
 
         return sorted(roles)
 
+    def signal_answer_is_authorized(claims, principal, channel):
+        if (
+            not isinstance(claims, dict) or claims.get("iss") != EXTERNAL_ISSUER or not claims.get("exp")
+            or not isinstance(principal, str) or principal != claims.get("suncoast_identity_id")
+        ):
+            return False
+        suncoast = claims.get("suncoast")
+        role_sources = [claims.get("suncoast_roles"), claims.get("suncoastRoles")]
+        if isinstance(suncoast, dict):
+            role_sources.append(suncoast.get("roles"))
+        roles = {
+            role.strip().lower()
+            for source in role_sources if isinstance(source, list)
+            for role in source if isinstance(role, str)
+        }
+        if channel == "preview":
+            return {"suncoast-research-preview-testers", "suncoast-research-storage-1gb"} <= roles
+        if channel == "production":
+            storage_roles = {f"suncoast-research-storage-{tier}gb" for tier in (1, 5, 10)}
+            return "research_application_users" in roles and bool(storage_roles & roles)
+        return False
+
     def build_session_vars(hasura_claims, jwt_roles, traceparent, tracestate, baggage, requested_role=None):
         session = {}
         for key, value in hasura_claims.items():
@@ -1348,23 +1370,13 @@ data:
         def do_POST(self):
             length = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(length) if length else b""
-            if self.path == "/async-policy/signal-preview-answer":
+            if self.path == "/async-policy/signal-answer":
                 allowed = False
                 try:
                     payload = json.loads(body)
                     token = extract_bearer_token(self.headers.get("Authorization", ""))
                     claims = decode_jwt(token) if token else None
-                    if claims and claims.get("iss") == EXTERNAL_ISSUER and claims.get("exp"):
-                        principal = claims.get("suncoast_identity_id")
-                        roles = claims.get("suncoast_roles")
-                        allowed = (
-                            isinstance(principal, str)
-                            and principal == payload.get("client_id")
-                            and isinstance(roles, list)
-                            and {"suncoast-research-preview-testers", "suncoast-research-storage-1gb"}.issubset(
-                                {role.strip().lower() for role in roles if isinstance(role, str)}
-                            )
-                        )
+                    allowed = signal_answer_is_authorized(claims, payload.get("client_id"), payload.get("release_channel"))
                 except (TypeError, ValueError, AttributeError):
                     pass
                 response = json.dumps({"allowed": allowed}).encode("utf-8")

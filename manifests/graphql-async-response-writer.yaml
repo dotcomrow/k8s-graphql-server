@@ -43,8 +43,10 @@ data:
     LOG_EVERY_MESSAGES = int(os.environ.get("LOG_EVERY_MESSAGES", "100"))
     HEARTBEAT_PATH = os.environ.get("HEARTBEAT_PATH", "/tmp/health/heartbeat")
 
-    SIGNAL_REQUEST_TOPIC = "signal.preview.answers.requests.v1"
-    SIGNAL_RESPONSE_TOPIC = "signal.preview.answers.responses.v1"
+    SIGNAL_REPLY_TOPICS = {
+      f"signal.{channel}.answers.requests.v1": f"signal.{channel}.answers.responses.v1"
+      for channel in ("preview", "production")
+    }
 
     RUNNING = True
 
@@ -164,7 +166,9 @@ data:
       expires_at = COALESCE(EXCLUDED.expires_at, graphql.client_async_messages.expires_at),
       updated_at = NOW()
     WHERE graphql.client_async_messages.status NOT IN ('cancelled', 'expired')
-      AND graphql.client_async_messages.request_kafka_topic IS DISTINCT FROM 'signal.preview.answers.requests.v1'
+      AND graphql.client_async_messages.request_kafka_topic NOT IN (
+        'signal.preview.answers.requests.v1', 'signal.production.answers.requests.v1'
+      )
     RETURNING id
     """
 
@@ -266,7 +270,7 @@ data:
         max_poll_records=1,
         consumer_timeout_ms=1000,
       )
-      consumer.subscribe([KAFKA_RESPONSE_TOPIC, SIGNAL_RESPONSE_TOPIC])
+      consumer.subscribe([KAFKA_RESPONSE_TOPIC, *SIGNAL_REPLY_TOPICS.values()])
       return consumer
 
 
@@ -388,10 +392,10 @@ data:
           (record["request_id"],),
         )
         existing = cur.fetchone()
-        protected = bool(existing and existing[1] == SIGNAL_REQUEST_TOPIC)
-        if protected or message.topic == SIGNAL_RESPONSE_TOPIC:
+        expected_signal_topic = SIGNAL_REPLY_TOPICS.get(existing[1]) if existing else None
+        if expected_signal_topic or message.topic in SIGNAL_REPLY_TOPICS.values():
           if (
-            not protected or message.topic != SIGNAL_RESPONSE_TOPIC
+            not expected_signal_topic or message.topic != expected_signal_topic
             or record["client_id"] != existing[0]
             or existing[2] in ("succeeded", "failed", "cancelled", "expired", "dead-lettered")
             or not existing[3] or existing[3] <= datetime.now(timezone.utc)

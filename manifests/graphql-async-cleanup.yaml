@@ -155,7 +155,7 @@ spec:
                   # OpenWebUI chat remains the durable history.
                   purged="$(psql_with_retry "WITH expired_signal AS (
                     SELECT id FROM graphql.client_async_messages
-                    WHERE request_kafka_topic = 'signal.preview.answers.requests.v1'
+                    WHERE request_kafka_topic IN ('signal.preview.answers.requests.v1', 'signal.production.answers.requests.v1')
                       AND expires_at < NOW()
                     ORDER BY expires_at, id LIMIT ${batch_size}
                   ), dropped AS (
@@ -163,4 +163,4 @@ spec:
                     WHERE id IN (SELECT id FROM expired_signal)
                     RETURNING 1
                   ) SELECT count(*) FROM dropped;")"
-                  echo "Removed ${purged} expired Signal preview transport receipt(s)"
+                  echo "Removed ${purged} expired Signal answer transport receipt(s)"

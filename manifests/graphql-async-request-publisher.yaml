@@ -23,9 +23,7 @@ data:
 
     KAFKA_REQUEST_TOPIC = os.environ.get("KAFKA_REQUEST_TOPIC", "graphql.async.requests.v1").strip()
     KAFKA_RESPONSE_TOPIC = os.environ.get("KAFKA_RESPONSE_TOPIC", "graphql.async.responses.v1").strip()
-    SIGNAL_HANDLER = "signal-preview-answer"
-    SIGNAL_REQUEST_TOPIC = "signal.preview.answers.requests.v1"
-    SIGNAL_RESPONSE_TOPIC = "signal.preview.answers.responses.v1"
+    SIGNAL_CHANNELS = {f"signal-{channel}-answer": channel for channel in ("preview", "production")}
 
     DB_URL_PATH = os.environ.get("DB_URL_PATH", "/vault/secrets/db-url")
 
@@ -465,27 +463,27 @@ data:
       return priority
 
 
-    def signal_answer_payload(input_data, request_headers, client_id, request_id, operation_name):
+    def signal_answer_payload(input_data, request_headers, client_id, request_id, operation_name, channel):
       payload = input_data.get("payload")
       if operation_name != "ask" or not isinstance(payload, dict) or set(payload) != {"workspaceId", "projectId", "question"}:
-        raise RequestError(400, "invalid Signal preview answer request")
+        raise RequestError(400, "invalid Signal answer request")
       try:
         ids = [uuid.UUID(value) for value in (request_id, payload["workspaceId"], payload["projectId"])]
         if ids[0].version != 4 or any(str(value) != raw for value, raw in zip(ids, (request_id, payload["workspaceId"], payload["projectId"]))):
           raise ValueError()
       except (AttributeError, ValueError, TypeError):
-        raise RequestError(400, "invalid Signal preview identifiers")
+        raise RequestError(400, "invalid Signal identifiers")
       question = payload["question"]
       if not isinstance(question, str) or not 3 <= len(question.strip()) <= 8000 or "\x00" in question:
-        raise RequestError(400, "invalid Signal preview question")
+        raise RequestError(400, "invalid Signal question")
       if not re.fullmatch(r"google:[A-Za-z0-9_-]{1,128}", client_id):
-        raise RequestError(403, "Signal preview requires a Google principal")
+        raise RequestError(403, "Signal requires a Google principal")
       authorization = request_headers.get("authorization")
       if not isinstance(authorization, str) or not authorization.lower().startswith("bearer "):
-        raise RequestError(403, "Signal preview requires an authenticated session")
+        raise RequestError(403, "Signal requires an authenticated session")
       request = urllib.request.Request(
-        ASYNC_POLICY_URL.rsplit("/", 1)[0] + "/signal-preview-answer",
-        data=json.dumps({"client_id": client_id}).encode("utf-8"),
+        ASYNC_POLICY_URL.rsplit("/", 1)[0] + "/signal-answer",
+        data=json.dumps({"client_id": client_id, "release_channel": channel}).encode("utf-8"),
         headers={"Authorization": authorization, "Content-Type": "application/json"},
         method="POST",
       )
@@ -494,12 +492,12 @@ data:
           allowed = json.load(response).get("allowed") is True
       except urllib.error.HTTPError as error:
         if error.code in (401, 403):
-          raise RequestError(403, "Signal preview and 1 GB memberships are required") from None
-        raise RequestError(503, "Signal preview authorization unavailable") from None
+          raise RequestError(403, "Signal application and storage memberships are required") from None
+        raise RequestError(503, "Signal authorization unavailable") from None
       except Exception:
-        raise RequestError(503, "Signal preview authorization unavailable") from None
+        raise RequestError(503, "Signal authorization unavailable") from None
       if not allowed:
-        raise RequestError(403, "Signal preview and 1 GB memberships are required")
+        raise RequestError(403, "Signal application and storage memberships are required")
       return {**payload, "question": question.strip()}
 
 
@@ -512,14 +510,14 @@ data:
       operation_name = ensure_required_text(input_data.get("operation"), "operation")
       payload = input_data.get("payload")
       metadata = parse_optional_object(input_data.get("metadata"), "metadata")
-      signal_preview = handler_name.lower() == SIGNAL_HANDLER
-      if signal_preview:
+      signal_channel = SIGNAL_CHANNELS.get(handler_name.lower())
+      if signal_channel:
         if normalize_role_name(session_vars.get("x-hasura-role")) != "user":
-          raise RequestError(403, "Signal preview requires a user session")
-        handler_name = SIGNAL_HANDLER
-        payload = signal_answer_payload(input_data, request_headers, client_id, request_id, operation_name)
+          raise RequestError(403, "Signal requires a user session")
+        handler_name = handler_name.lower()
+        payload = signal_answer_payload(input_data, request_headers, client_id, request_id, operation_name, signal_channel)
         expires_at = min(expires_at, submitted_at + timedelta(minutes=8))
-        metadata = {"operation_type": "signal.preview.answer", "operation_version": "1.0.0", "max_attempts": 1}
+        metadata = {"operation_type": f"signal.{signal_channel}.answer", "operation_version": "1.0.0", "max_attempts": 1}
       else:
         required_role = resolve_required_role(input_data, metadata)
         ensure_required_role_granted(session_vars, required_role)
@@ -550,10 +548,10 @@ data:
       if str(session_vars.get("x-hasura-role") or "").strip().lower() != "service" and reply_topic != KAFKA_RESPONSE_TOPIC:
         raise RequestError(403, "custom reply_topic is restricted to the service role")
 
-      if signal_preview:
+      if signal_channel:
         if not_before is not None:
-          raise RequestError(400, "Signal preview answers cannot be scheduled")
-        reply_topic = SIGNAL_RESPONSE_TOPIC
+          raise RequestError(400, "Signal answers cannot be scheduled")
+        reply_topic = f"signal.{signal_channel}.answers.responses.v1"
 
       trace = {}
       traceparent = request_headers.get("traceparent")
@@ -614,9 +612,9 @@ data:
     def write_pending_record(db_url, request_id, client_id, message, expires_at, not_before, max_attempts):
       request_payload = json.dumps(message, separators=(",", ":"), ensure_ascii=False)
       route = message.get("route") if isinstance(message.get("route"), dict) else {}
-      private = route.get("handler") == SIGNAL_HANDLER
-      request_topic = SIGNAL_REQUEST_TOPIC if private else KAFKA_REQUEST_TOPIC
-      response_topic = SIGNAL_RESPONSE_TOPIC if private else KAFKA_RESPONSE_TOPIC
+      signal_channel = SIGNAL_CHANNELS.get(route.get("handler"))
+      request_topic = f"signal.{signal_channel}.answers.requests.v1" if signal_channel else KAFKA_REQUEST_TOPIC
+      response_topic = f"signal.{signal_channel}.answers.responses.v1" if signal_channel else KAFKA_RESPONSE_TOPIC
       message_metadata = message.get("metadata") if isinstance(message.get("metadata"), dict) else {}
       metadata = json.dumps(
         {

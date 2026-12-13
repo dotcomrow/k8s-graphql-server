@@ -1,0 +1,86 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: graphql-protected-operation-routes
+  namespace: graphql
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+data:
+  routes.json: |
+    {
+      "routes": {
+        "signal-preview-answer": {
+          "operation": "ask",
+          "operation_type": "signal.preview.answer",
+          "operation_version": "1.0.0",
+          "request_topic": "signal.preview.answers.requests.v1",
+          "response_topic": "signal.preview.answers.responses.v1",
+          "max_queue_seconds": 480,
+          "active_roles": [
+            "user"
+          ],
+          "issuer_scope": "external",
+          "principal_pattern": "google:[A-Za-z0-9_-]{1,128}",
+          "all_memberships": [
+            "suncoast-research-preview-testers",
+            "suncoast-research-storage-1gb"
+          ],
+          "any_memberships": [],
+          "payload_schema": {
+            "$ref": "#/$defs/signalAnswer"
+          }
+        },
+        "signal-production-answer": {
+          "operation": "ask",
+          "operation_type": "signal.production.answer",
+          "operation_version": "1.0.0",
+          "request_topic": "signal.production.answers.requests.v1",
+          "response_topic": "signal.production.answers.responses.v1",
+          "max_queue_seconds": 480,
+          "active_roles": [
+            "user"
+          ],
+          "issuer_scope": "external",
+          "principal_pattern": "google:[A-Za-z0-9_-]{1,128}",
+          "all_memberships": [
+            "research_application_users"
+          ],
+          "any_memberships": [
+            "suncoast-research-storage-1gb",
+            "suncoast-research-storage-5gb",
+            "suncoast-research-storage-10gb"
+          ],
+          "payload_schema": {
+            "$ref": "#/$defs/signalAnswer"
+          }
+        }
+      },
+      "schemas": {
+        "signalAnswer": {
+          "type": "object",
+          "required": [
+            "workspaceId",
+            "projectId",
+            "question"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "workspaceId": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+            },
+            "projectId": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+            },
+            "question": {
+              "type": "string",
+              "minLength": 3,
+              "maxLength": 8000,
+              "pattern": "^\\S[\\s\\S]+\\S$",
+            "not": {"pattern": "\\u0000"}
+            }
+          }
+        }
+      }
+    }

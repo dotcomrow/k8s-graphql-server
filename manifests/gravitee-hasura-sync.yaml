@@ -1071,6 +1071,32 @@ data:
 
         return sorted(roles)
 
+    PROTECTED_ROUTES = json.loads(os.environ.get("GRAPHQL_PROTECTED_OPERATION_ROUTES", "{}")).get("routes", {})
+
+
+    def protected_operation_is_authorized(claims, principal, handler, operation):
+        route = PROTECTED_ROUTES.get(handler)
+        if not route or operation != route["operation"]:
+            return False
+        expected_issuer = {"external": EXTERNAL_ISSUER, "internal": INTERNAL_ISSUER}.get(route["issuer_scope"])
+        if (
+            not expected_issuer or not isinstance(claims, dict) or claims.get("iss") != expected_issuer or not claims.get("exp")
+            or not isinstance(principal, str) or not principal or principal != claims.get("suncoast_identity_id")
+        ):
+            return False
+        suncoast = claims.get("suncoast")
+        role_sources = [claims.get("suncoast_roles"), claims.get("suncoastRoles")]
+        if isinstance(suncoast, dict):
+            role_sources.append(suncoast.get("roles"))
+        roles = {
+            role.strip().lower()
+            for source in role_sources if isinstance(source, list)
+            for role in source if isinstance(role, str)
+        }
+        required = set(route.get("all_memberships", []))
+        alternatives = set(route.get("any_memberships", []))
+        return required <= roles and (not alternatives or bool(alternatives & roles))
+
     def build_session_vars(hasura_claims, jwt_roles, traceparent, tracestate, baggage, requested_role=None):
         session = {}
         for key, value in hasura_claims.items():
@@ -1348,6 +1374,24 @@ data:
         def do_POST(self):
             length = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(length) if length else b""
+            if self.path == "/async-policy/protected-operation":
+                allowed = False
+                try:
+                    payload = json.loads(body)
+                    token = extract_bearer_token(self.headers.get("Authorization", ""))
+                    claims = decode_jwt(token) if token else None
+                    allowed = protected_operation_is_authorized(
+                        claims, payload.get("client_id"), payload.get("handler"), payload.get("operation")
+                    )
+                except (TypeError, ValueError, AttributeError):
+                    pass
+                response = json.dumps({"allowed": allowed}).encode("utf-8")
+                self.send_response(200 if allowed else 403)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(response)))
+                self.end_headers()
+                self.wfile.write(response)
+                return
             if self.path.startswith("/async-policy/authorize"):
                 try:
                     payload = json.loads(body.decode("utf-8") or "{}")
@@ -1681,6 +1725,8 @@ kind: Deployment
 metadata:
   name: graphql-gravitee-sync
   namespace: graphql
+  annotations:
+    reloader.stakater.com/auto: "true"
 spec:
   replicas: 1
   selector:
@@ -1733,6 +1779,11 @@ spec:
           ports:
             - containerPort: 8080
           env:
+            - name: GRAPHQL_PROTECTED_OPERATION_ROUTES
+              valueFrom:
+                configMapKeyRef:
+                  name: graphql-protected-operation-routes
+                  key: routes.json
             - name: HASURA_URL
               value: "http://hasura.graphql.svc.cluster.local:8080"
             - name: HASURA_ADMIN_SECRET_PATH

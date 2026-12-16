@@ -527,26 +527,42 @@ spec:
               fi
 
               account_devices_role="account_notification_devices"
-              if ! permission_exists "$account_devices_role" "select_permissions"; then
-                metadata_post "$(jq -n --arg source "${SOURCE_NAME}" --arg role "$account_devices_role" '{
-                  type: "pg_create_select_permission",
-                  args: {
-                    source: $source,
-                    table: {schema: "graphql", name: "client_async_messages"},
-                    role: $role,
-                    permission: {
-                      columns: ["request_id", "status", "response_payload"],
-                      filter: {
-                        client_id: {_eq: "X-Hasura-User-Id"},
-                        operation_type: {_eq: "account.notification-devices.list"},
-                        expires_at: {_gt: "now"}
-                      },
-                      limit: 50,
-                      query_root_fields: [],
-                      subscription_root_fields: ["select"]
-                    }
-                  }
-                }')"
+              account_devices_operation_filter='{"_in":["account.notification-devices.list","account.notification-devices.remove"]}'
+              if ! jq -e --arg source "${SOURCE_NAME}" --arg role "$account_devices_role" \
+                --argjson expected "$account_devices_operation_filter" '
+                .sources[] | select(.name == $source) | .tables[]?
+                | select(.table == {schema: "graphql", name: "client_async_messages"})
+                | .select_permissions[]? | select(.role == $role)
+                | .permission.filter.operation_type == $expected
+              ' /tmp/metadata.json >/dev/null; then
+                account_devices_permission_exists=false
+                if permission_exists "$account_devices_role" "select_permissions"; then
+                  account_devices_permission_exists=true
+                fi
+                account_devices_permission_payload="$(jq -n --arg source "${SOURCE_NAME}" --arg role "$account_devices_role" \
+                  --argjson operation_filter "$account_devices_operation_filter" \
+                  --argjson existing "$account_devices_permission_exists" '
+                  {source: $source, table: {schema: "graphql", name: "client_async_messages"}, role: $role} as $target
+                  | {
+                    type: "bulk",
+                    args: ((if $existing then [{type: "pg_drop_select_permission", args: $target}] else [] end) + [{
+                      type: "pg_create_select_permission",
+                      args: ($target + {
+                        permission: {
+                          columns: ["request_id", "status", "response_payload"],
+                          filter: {
+                            client_id: {_eq: "X-Hasura-User-Id"},
+                            operation_type: $operation_filter,
+                            expires_at: {_gt: "now"}
+                          },
+                          limit: 50,
+                          query_root_fields: [],
+                          subscription_root_fields: ["select"]
+                        }
+                      })
+                    }])
+                  }')"
+                metadata_post "$account_devices_permission_payload"
               fi
               if ! action_permission_exists "publish_async_request" "$account_devices_role"; then
                 metadata_post "$(jq -n --arg role "$account_devices_role" '{

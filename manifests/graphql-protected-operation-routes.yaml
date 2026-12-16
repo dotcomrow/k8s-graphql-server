@@ -10,9 +10,6 @@ data:
     {
       "routes": {
         "account-notification-devices": {
-          "operation": "list",
-          "operation_type": "account.notification-devices.list",
-          "operation_version": "1.0.0",
           "request_topic": "account.notification-devices.requests.v1",
           "response_topic": "account.notification-devices.responses.v1",
           "max_queue_seconds": 45,
@@ -20,13 +17,28 @@ data:
             "account_notification_devices"
           ],
           "identity": "verified_account_email",
-          "payload_schema": {
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-              "cursor": {
-                "type": "string",
-                "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+          "operations": {
+            "list": {
+              "operation_type": "account.notification-devices.list",
+              "operation_version": "1.0.0",
+              "payload_schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "cursor": {"$ref": "#/$defs/account_device_uuid"}
+                }
+              }
+            },
+            "remove": {
+              "operation_type": "account.notification-devices.remove",
+              "operation_version": "1.0.0",
+              "payload_schema": {
+                "type": "object",
+                "required": ["device_id"],
+                "additionalProperties": false,
+                "properties": {
+                  "device_id": {"$ref": "#/$defs/account_device_uuid"}
+                }
               }
             }
           }
@@ -78,6 +90,10 @@ data:
         }
       },
       "schemas": {
+        "account_device_uuid": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+        },
         "signalAnswer": {
           "type": "object",
           "required": [

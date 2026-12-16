@@ -1114,9 +1114,17 @@ data:
     PROTECTED_ROUTES = json.loads(os.environ.get("GRAPHQL_PROTECTED_OPERATION_ROUTES", "{}")).get("routes", {})
 
 
+    def protected_route_supports_operation(route, operation):
+        if not isinstance(operation, str):
+            return False
+        if "operations" in route:
+            return operation in route["operations"]
+        return operation == route.get("operation")
+
+
     def protected_operation_is_authorized(claims, principal, handler, operation):
         route = PROTECTED_ROUTES.get(handler)
-        if not route or operation != route["operation"]:
+        if not route or not protected_route_supports_operation(route, operation):
             return False
         expected_issuer = {"external": EXTERNAL_ISSUER, "internal": INTERNAL_ISSUER}.get(route["issuer_scope"])
         if (
@@ -1433,7 +1441,7 @@ data:
                     if route.get("identity") == "verified_account_email":
                         identity = account_devices_identity(claims)
                         if (identity and identity["client_id"] == payload.get("client_id")
-                                and route["operation"] == payload.get("operation")):
+                                and protected_route_supports_operation(route, payload.get("operation"))):
                             result = {"allowed": True, "verified_email": identity["email"]}
                     else:
                         result["allowed"] = protected_operation_is_authorized(

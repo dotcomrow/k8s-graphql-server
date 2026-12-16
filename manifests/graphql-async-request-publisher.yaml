@@ -26,9 +26,14 @@ data:
     KAFKA_RESPONSE_TOPIC = os.environ.get("KAFKA_RESPONSE_TOPIC", "graphql.async.responses.v1").strip()
     PROTECTED_OPERATION_CONFIG = json.loads(os.environ.get("GRAPHQL_PROTECTED_OPERATION_ROUTES", "{}"))
     PROTECTED_ROUTES = PROTECTED_OPERATION_CONFIG.get("routes", {})
-    PAYLOAD_SCHEMAS = {
-      handler: Draft202012Validator({"$defs": PROTECTED_OPERATION_CONFIG.get("schemas", {}), **route["payload_schema"]})
+    PROTECTED_OPERATIONS = {
+      (handler, name): operation
       for handler, route in PROTECTED_ROUTES.items()
+      for name, operation in (route["operations"] if "operations" in route else {route["operation"]: route}).items()
+    }
+    PAYLOAD_SCHEMAS = {
+      key: Draft202012Validator({"$defs": PROTECTED_OPERATION_CONFIG.get("schemas", {}), **operation["payload_schema"]})
+      for key, operation in PROTECTED_OPERATIONS.items()
     }
 
     protected_topic_pairs = [(route["request_topic"], route["response_topic"]) for route in PROTECTED_ROUTES.values()]
@@ -478,7 +483,8 @@ data:
 
     def protected_operation_payload(input_data, request_headers, client_id, request_id, handler, operation_name, route):
       payload = input_data.get("payload")
-      if operation_name != route["operation"] or not PAYLOAD_SCHEMAS[handler].is_valid(payload):
+      validator = PAYLOAD_SCHEMAS.get((handler, operation_name))
+      if validator is None or not validator.is_valid(payload):
         raise RequestError(400, "invalid protected operation payload")
       try:
         parsed_id = uuid.UUID(request_id)
@@ -536,10 +542,11 @@ data:
           raise RequestError(403, "active role is not authorized for this protected operation")
         handler_name = handler_name.lower()
         payload = protected_operation_payload(input_data, request_headers, client_id, request_id, handler_name, operation_name, protected_route)
+        operation = PROTECTED_OPERATIONS[(handler_name, operation_name)]
         expires_at = min(expires_at, submitted_at + timedelta(seconds=protected_route["max_queue_seconds"]))
         metadata = {
-          "operation_type": protected_route["operation_type"],
-          "operation_version": protected_route["operation_version"],
+          "operation_type": operation["operation_type"],
+          "operation_version": operation["operation_version"],
           "max_attempts": 1,
         }
       else:

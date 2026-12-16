@@ -526,4 +526,33 @@ spec:
                 IFS="${PREV_IFS}"
               fi
 
+              account_devices_role="account_notification_devices"
+              if ! permission_exists "$account_devices_role" "select_permissions"; then
+                metadata_post "$(jq -n --arg source "${SOURCE_NAME}" --arg role "$account_devices_role" '{
+                  type: "pg_create_select_permission",
+                  args: {
+                    source: $source,
+                    table: {schema: "graphql", name: "client_async_messages"},
+                    role: $role,
+                    permission: {
+                      columns: ["request_id", "status", "response_payload"],
+                      filter: {
+                        client_id: {_eq: "X-Hasura-User-Id"},
+                        operation_type: {_eq: "account.notification-devices.list"},
+                        expires_at: {_gt: "now"}
+                      },
+                      limit: 50,
+                      query_root_fields: [],
+                      subscription_root_fields: ["select"]
+                    }
+                  }
+                }')"
+              fi
+              if ! action_permission_exists "publish_async_request" "$account_devices_role"; then
+                metadata_post "$(jq -n --arg role "$account_devices_role" '{
+                  type: "create_action_permission",
+                  args: {action: "publish_async_request", role: $role}
+                }')"
+              fi
+
               echo "graphql.client_async_messages bootstrap complete"

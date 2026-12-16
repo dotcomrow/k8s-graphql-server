@@ -926,6 +926,34 @@ data:
         except Exception:
             return {}
 
+    ACCOUNT_DEVICES_ROLE = "account_notification_devices"
+    ACCOUNT_DEVICES_AUDIENCE = "suncoast-account-notification-devices"
+
+    def has_account_devices_audience(claims):
+        audience = claims.get("aud")
+        return audience == ACCOUNT_DEVICES_AUDIENCE or (
+            isinstance(audience, list) and ACCOUNT_DEVICES_AUDIENCE in audience
+        )
+
+    def account_devices_identity(claims):
+        if not isinstance(claims, dict):
+            return None
+        realm = {INTERNAL_ISSUER: "internal", EXTERNAL_ISSUER: "external"}.get(claims.get("iss"))
+        subject = claims.get("sub")
+        email = claims.get("email")
+        if (
+            not realm or claims.get("azp") != "account-console" or claims.get("typ") != "Bearer"
+            or not has_account_devices_audience(claims)
+            or not claims.get("exp") or not isinstance(subject, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", subject)
+            or claims.get("email_verified") is not True or not isinstance(email, str)
+        ):
+            return None
+        email = email.strip().lower()
+        if len(email) > 254 or not re.fullmatch(r"[^@\s]+@[^@\s]+", email):
+            return None
+        return {"client_id": f"account-notification-devices:{realm}:{subject}", "email": email}
+
     def decode_jwt(token):
         external_aud = load_external_audience()
         configs = []
@@ -941,6 +969,18 @@ data:
         token_issuer = str(unverified_claims.get("iss") or "").strip()
         token_aud = normalize_claim_value(unverified_claims.get("aud"))
         token_kid = str(unverified_header.get("kid") or "").strip()
+
+        if unverified_claims.get("azp") == "account-console" and has_account_devices_audience(unverified_claims):
+            jwk_url = {INTERNAL_ISSUER: INTERNAL_JWK_URL, EXTERNAL_ISSUER: EXTERNAL_JWK_URL}.get(token_issuer)
+            if not jwk_url:
+                return None
+            try:
+                key = get_jwks_client(jwk_url).get_signing_key_from_jwt(token).key
+                claims = jwt_decode(token, key, algorithms=["RS256"], audience=ACCOUNT_DEVICES_AUDIENCE,
+                                    issuer=token_issuer, leeway=JWT_CLOCK_SKEW_SECONDS)
+                return claims if account_devices_identity(claims) else None
+            except Exception:
+                return None
 
         include_internal = token_issuer in ("", INTERNAL_ISSUER)
         include_external = token_issuer in ("", EXTERNAL_ISSUER)
@@ -1291,7 +1331,16 @@ data:
                     self.send_response(401)
                     self.end_headers()
                     return
-                hasura_claims = extract_hasura_claims(claims)
+                account_identity = account_devices_identity(claims)
+                if account_identity:
+                    # Account Console credentials have one narrowly scoped role.
+                    hasura_claims = {
+                        "x-hasura-default-role": ACCOUNT_DEVICES_ROLE,
+                        "x-hasura-allowed-roles": [ACCOUNT_DEVICES_ROLE],
+                        "x-hasura-user-id": account_identity["client_id"],
+                    }
+                else:
+                    hasura_claims = extract_hasura_claims(claims)
                 traceparent = (
                     self.headers.get("traceparent")
                     or self.headers.get("Traceparent")
@@ -1323,7 +1372,7 @@ data:
                     or self.headers.get("X-Hasura-Role")
                 )
                 requested_role = str(requested_role or "").strip()
-                jwt_roles = extract_jwt_roles(claims)
+                jwt_roles = [] if account_identity else extract_jwt_roles(claims)
                 session_vars = build_session_vars(
                     hasura_claims,
                     jwt_roles,
@@ -1375,17 +1424,25 @@ data:
             length = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(length) if length else b""
             if self.path == "/async-policy/protected-operation":
-                allowed = False
+                result = {"allowed": False}
                 try:
                     payload = json.loads(body)
                     token = extract_bearer_token(self.headers.get("Authorization", ""))
                     claims = decode_jwt(token) if token else None
-                    allowed = protected_operation_is_authorized(
-                        claims, payload.get("client_id"), payload.get("handler"), payload.get("operation")
-                    )
+                    route = PROTECTED_ROUTES.get(payload.get("handler"), {})
+                    if route.get("identity") == "verified_account_email":
+                        identity = account_devices_identity(claims)
+                        if (identity and identity["client_id"] == payload.get("client_id")
+                                and route["operation"] == payload.get("operation")):
+                            result = {"allowed": True, "verified_email": identity["email"]}
+                    else:
+                        result["allowed"] = protected_operation_is_authorized(
+                            claims, payload.get("client_id"), payload.get("handler"), payload.get("operation")
+                        )
                 except (TypeError, ValueError, AttributeError):
                     pass
-                response = json.dumps({"allowed": allowed}).encode("utf-8")
+                allowed = result["allowed"]
+                response = json.dumps(result).encode("utf-8")
                 self.send_response(200 if allowed else 403)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(response)))

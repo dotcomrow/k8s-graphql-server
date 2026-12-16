@@ -74,6 +74,8 @@ data:
     MARK_PUBLISHED_SQL = """
     UPDATE graphql.async_operation_outbox
     SET published_at = NOW(), kafka_partition = %s, kafka_offset = %s,
+        payload = CASE WHEN kafka_topic = 'account.notification-devices.requests.v1'
+                        THEN payload #- '{payload,verified_email}' ELSE payload END,
         locked_at = NULL, locked_by = NULL, last_error = NULL, updated_at = NOW()
     WHERE id = %s
     """

@@ -9,6 +9,28 @@ data:
   routes.json: |
     {
       "routes": {
+        "account-notification-devices": {
+          "operation": "list",
+          "operation_type": "account.notification-devices.list",
+          "operation_version": "1.0.0",
+          "request_topic": "account.notification-devices.requests.v1",
+          "response_topic": "account.notification-devices.responses.v1",
+          "max_queue_seconds": 45,
+          "active_roles": [
+            "account_notification_devices"
+          ],
+          "identity": "verified_account_email",
+          "payload_schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "cursor": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+              }
+            }
+          }
+        },
         "signal-preview-answer": {
           "operation": "ask",
           "operation_type": "signal.preview.answer",

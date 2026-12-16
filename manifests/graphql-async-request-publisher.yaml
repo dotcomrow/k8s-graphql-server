@@ -499,15 +499,20 @@ data:
       )
       try:
         with urllib.request.urlopen(request, timeout=ASYNC_POLICY_TIMEOUT_SECONDS) as response:
-          allowed = json.load(response).get("allowed") is True
+          decision = json.load(response)
       except urllib.error.HTTPError as error:
         if error.code in (401, 403):
           raise RequestError(403, "protected operation membership requirements were not met") from None
         raise RequestError(503, "protected operation authorization unavailable") from None
       except Exception:
         raise RequestError(503, "protected operation authorization unavailable") from None
-      if not allowed:
-        raise RequestError(403, "protected operation membership requirements were not met")
+      if decision.get("allowed") is not True:
+        raise RequestError(403, "protected operation authorization was denied")
+      if route.get("identity") == "verified_account_email":
+        verified_email = decision.get("verified_email")
+        if not isinstance(verified_email, str) or not verified_email:
+          raise RequestError(403, "a verified account email is required")
+        return {**payload, "verified_email": verified_email}
       return payload
 
 
@@ -521,6 +526,10 @@ data:
       payload = input_data.get("payload")
       metadata = parse_optional_object(input_data.get("metadata"), "metadata")
       protected_route = PROTECTED_ROUTES.get(handler_name.lower())
+      if normalize_role_name(session_vars.get("x-hasura-role")) == "account_notification_devices" and (
+          not protected_route or protected_route.get("identity") != "verified_account_email"
+      ):
+        raise RequestError(403, "operation is unavailable to the account notification devices role")
       if protected_route:
         active_role = normalize_role_name(session_vars.get("x-hasura-role"))
         if active_role not in protected_route["active_roles"]:
@@ -627,9 +636,13 @@ data:
 
 
     def write_pending_record(db_url, request_id, client_id, message, expires_at, not_before, max_attempts):
-      request_payload = json.dumps(message, separators=(",", ":"), ensure_ascii=False)
+      outbox_payload = json.dumps(message, separators=(",", ":"), ensure_ascii=False)
       route = message.get("route") if isinstance(message.get("route"), dict) else {}
       protected_route = PROTECTED_ROUTES.get(route.get("handler"))
+      request_payload = outbox_payload
+      if protected_route and protected_route.get("identity") == "verified_account_email":
+        public_payload = {key: value for key, value in message["payload"].items() if key != "verified_email"}
+        request_payload = json.dumps({**message, "payload": public_payload}, separators=(",", ":"), ensure_ascii=False)
       request_topic = protected_route["request_topic"] if protected_route else KAFKA_REQUEST_TOPIC
       response_topic = protected_route["response_topic"] if protected_route else KAFKA_RESPONSE_TOPIC
       message_metadata = message.get("metadata") if isinstance(message.get("metadata"), dict) else {}
@@ -686,7 +699,7 @@ data:
                 request_id,
                 request_topic,
                 request_id,
-                request_payload,
+                outbox_payload,
                 not_before,
               ),
             )

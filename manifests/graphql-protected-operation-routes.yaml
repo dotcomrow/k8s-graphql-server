@@ -134,6 +134,20 @@ data:
               "payload_schema": {
                 "$ref": "#/$defs/signalResultActions_apiSave"
               }
+            },
+            "api-run": {
+              "operation_type": "signal.preview.result-actions.api-run",
+              "operation_version": "1.0.0",
+              "payload_schema": {
+                "$ref": "#/$defs/signalResultActions_apiRun"
+              }
+            },
+            "api-run-status": {
+              "operation_type": "signal.preview.result-actions.api-run-status",
+              "operation_version": "1.0.0",
+              "payload_schema": {
+                "$ref": "#/$defs/signalResultActions_apiRunStatus"
+              }
             }
           }
         },
@@ -189,6 +203,20 @@ data:
               "operation_version": "1.0.0",
               "payload_schema": {
                 "$ref": "#/$defs/signalResultActions_apiSave"
+              }
+            },
+            "api-run": {
+              "operation_type": "signal.production.result-actions.api-run",
+              "operation_version": "1.0.0",
+              "payload_schema": {
+                "$ref": "#/$defs/signalResultActions_apiRun"
+              }
+            },
+            "api-run-status": {
+              "operation_type": "signal.production.result-actions.api-run-status",
+              "operation_version": "1.0.0",
+              "payload_schema": {
+                "$ref": "#/$defs/signalResultActions_apiRunStatus"
               }
             }
           }
@@ -352,13 +380,64 @@ data:
               "type": "integer",
               "minimum": 0,
               "maximum": 2147483646
+            }
+          }
+        },
+        "signalResultActions_apiRun": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "workspaceId",
+            "projectId",
+            "workflowId",
+            "idempotencyKey",
+            "input"
+          ],
+          "properties": {
+            "workspaceId": {
+              "$ref": "#/$defs/account_device_uuid"
             },
-            "credentialHash": {
-              "type": [
-                "string",
-                "null"
-              ],
-              "pattern": "^[a-f0-9]{64}$"
+            "projectId": {
+              "$ref": "#/$defs/account_device_uuid"
+            },
+            "workflowId": {
+              "$ref": "#/$defs/account_device_uuid"
+            },
+            "idempotencyKey": {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9._:-]{1,128}$"
+            },
+            "input": {
+              "type": "object",
+              "minProperties": 1,
+              "maxProperties": 1,
+              "propertyNames": {
+                "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,63}$"
+              }
+            }
+          }
+        },
+        "signalResultActions_apiRunStatus": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "workspaceId",
+            "projectId",
+            "workflowId",
+            "runId"
+          ],
+          "properties": {
+            "workspaceId": {
+              "$ref": "#/$defs/account_device_uuid"
+            },
+            "projectId": {
+              "$ref": "#/$defs/account_device_uuid"
+            },
+            "workflowId": {
+              "$ref": "#/$defs/account_device_uuid"
+            },
+            "runId": {
+              "$ref": "#/$defs/account_device_uuid"
             }
           }
         },

@@ -1229,7 +1229,7 @@ spec:
       annotations:
         linkerd.io/inject: "disabled"
         reloader.stakater.com/auto: "true"
-        platform.suncoast.systems/result-actions-route-revision: "v3"
+        platform.suncoast.systems/result-actions-route-revision: "v4"
         platform.suncoast.systems/account-device-routing-revision: "v1"
         vault.hashicorp.com/agent-inject: "true"
         vault.hashicorp.com/role: "graphql-async-response-writer"

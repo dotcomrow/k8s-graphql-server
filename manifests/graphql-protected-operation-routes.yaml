@@ -128,6 +128,13 @@ data:
                 "$ref": "#/$defs/signalResultActions_test"
               }
             },
+            "api-integration-workflows": {
+              "operation_type": "signal.preview.result-actions.api-integration-workflows",
+              "operation_version": "1.0.0",
+              "payload_schema": {
+                "$ref": "#/$defs/signalResultActions_load"
+              }
+            },
             "api-save": {
               "operation_type": "signal.preview.result-actions.api-save",
               "operation_version": "1.0.0",
@@ -196,6 +203,13 @@ data:
               "operation_version": "1.0.0",
               "payload_schema": {
                 "$ref": "#/$defs/signalResultActions_test"
+              }
+            },
+            "api-integration-workflows": {
+              "operation_type": "signal.production.result-actions.api-integration-workflows",
+              "operation_version": "1.0.0",
+              "payload_schema": {
+                "$ref": "#/$defs/signalResultActions_load"
               }
             },
             "api-save": {

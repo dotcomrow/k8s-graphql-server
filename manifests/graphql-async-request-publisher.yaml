@@ -4,6 +4,227 @@ metadata:
   name: graphql-async-request-publisher
   namespace: graphql
 data:
+  integration_credentials.py: |
+    """Credential storage and scope checks for the Signal GraphQL operations."""
+    import hashlib
+    import hmac
+    import re
+    import secrets
+    from uuid import UUID, uuid4
+
+    import psycopg
+    from psycopg.rows import dict_row
+    from psycopg.types.json import Jsonb
+
+    ACCESS_ROLE = "signal_integration"
+    EXCHANGE_ROLE = "signal_integration_exchange"
+    CLIENT_PREFIX = "signal-integration:"
+    CHANNELS = ("preview", "production")
+    WORKFLOW_OPERATIONS = ("api-run", "api-run-status")
+    DISCOVERY_OPERATION = "api-integration-workflows"
+    TOKEN_LIFETIME_SECONDS = 600
+    TOKEN_PATTERN = re.compile(r"sig_(credential|access)_([0-9a-f-]{36})\.([A-Za-z0-9_-]{43})")
+    GOOGLE_PRINCIPAL = re.compile(r"google:[A-Za-z0-9_-]{1,128}")
+    TOKEN_COLUMNS = "id, owner, release_channel, workspace_id, workflow_scopes"
+
+
+    class CredentialError(Exception):
+        def __init__(self, status, message):
+            super().__init__(message)
+            self.status = status
+
+
+    def uuid_value(value):
+        try:
+            parsed = UUID(value)
+            if str(parsed) == value:
+                return parsed
+        except (ValueError, TypeError, AttributeError):
+            pass
+        raise CredentialError(400, "A canonical Signal identifier is required.")
+
+
+    def handler_for(channel):
+        if channel not in CHANNELS:
+            raise CredentialError(400, "Select a Signal environment.")
+        return f"signal-{channel}-result-actions"
+
+
+    def token_format(authorization):
+        scheme, _, value = (authorization or "").partition(" ")
+        match = TOKEN_PATTERN.fullmatch(value) if scheme.lower() == "bearer" else None
+        if not match:
+            raise CredentialError(401, "The Signal integration credential is invalid or expired.")
+        kind, credential_id, _ = match.groups()
+        try:
+            return kind, uuid_value(credential_id), digest(value)
+        except CredentialError:
+            raise CredentialError(401, "The Signal integration credential is invalid or expired.") from None
+
+
+    def digest(token):
+        return hashlib.sha256(token.encode("ascii")).hexdigest()
+
+
+    def authenticate(cursor, authorization, expected_kind=None, lock=False):
+        kind, credential_id, token_hash = token_format(authorization)
+        if expected_kind and kind != expected_kind:
+            raise CredentialError(401, "Use the credential type required by this operation.")
+        if kind == "credential":
+            cursor.execute(
+                f"SELECT {TOKEN_COLUMNS}, secret_hash FROM graphql.signal_integration_credentials"
+                " WHERE id=%s AND revoked_at IS NULL" + (" FOR UPDATE" if lock else ""),
+                (credential_id,),
+            )
+            credential = cursor.fetchone()
+            if credential and not hmac.compare_digest(credential.pop("secret_hash"), token_hash):
+                credential = None
+        else:
+            cursor.execute(
+                f"SELECT {', '.join('c.' + c for c in TOKEN_COLUMNS.split(', '))}"
+                " FROM graphql.signal_integration_credentials c JOIN graphql.signal_integration_tokens t"
+                " ON t.credential_id=c.id WHERE c.id=%s AND c.revoked_at IS NULL"
+                " AND t.token_hash=%s AND t.expires_at > now()" + (" FOR SHARE OF c" if lock else ""),
+                (credential_id, token_hash),
+            )
+            credential = cursor.fetchone()
+        if not credential:
+            raise CredentialError(401, "The Signal integration credential is invalid or expired.")
+        return kind, credential
+
+
+    def authorize(db_url, authorization):
+        with psycopg.connect(db_url, connect_timeout=3, row_factory=dict_row) as connection:
+            with connection.cursor() as cursor:
+                kind, credential = authenticate(cursor, authorization)
+        return {
+            "X-Hasura-Role": EXCHANGE_ROLE if kind == "credential" else ACCESS_ROLE,
+            "X-Hasura-User-Id": CLIENT_PREFIX + str(credential["id"]),
+        }
+
+
+    def exchange(db_url, authorization):
+        with psycopg.connect(db_url, connect_timeout=3, row_factory=dict_row) as connection:
+            with connection.cursor() as cursor:
+                _, credential = authenticate(cursor, authorization, "credential", lock=True)
+                identifier = credential["id"]
+                cursor.execute(
+                    "DELETE FROM graphql.signal_integration_tokens WHERE credential_id=%s AND expires_at<=now()",
+                    (identifier,),
+                )
+                cursor.execute(
+                    "SELECT count(*) AS active FROM graphql.signal_integration_tokens WHERE credential_id=%s",
+                    (identifier,),
+                )
+                if cursor.fetchone()["active"] >= 20:
+                    raise CredentialError(429, "Reuse a current access token before requesting another.")
+                access_token = f"sig_access_{identifier}.{secrets.token_urlsafe(32)}"
+                cursor.execute(
+                    "INSERT INTO graphql.signal_integration_tokens (credential_id,token_hash,expires_at)"
+                    " VALUES (%s,%s,now()+%s * interval '1 second')",
+                    (identifier, digest(access_token), TOKEN_LIFETIME_SECONDS),
+                )
+        return {"access_token": access_token, "token_type": "Bearer", "expires_in": TOKEN_LIFETIME_SECONDS}
+
+
+    def check_scope(cursor, authorization, message):
+        _, credential = authenticate(cursor, authorization, "access", lock=True)
+        payload = message["payload"]
+        route = message["route"]
+        identifier = str(credential["id"])
+        project = credential["workflow_scopes"].get(payload.get("workflowId"))
+        if (
+            message["client_id"] != CLIENT_PREFIX + identifier
+            or route["handler"] != handler_for(credential["release_channel"])
+            or route["operation"] not in WORKFLOW_OPERATIONS
+            or payload.get("workspaceId") != str(credential["workspace_id"])
+            or not project or project != payload.get("projectId")
+        ):
+            raise CredentialError(403, "This integration credential cannot use the requested workflow.")
+        return {"id": identifier, "owner": credential["owner"]}
+
+
+    def credential_view(row):
+        return {
+            "id": str(row["id"]), "name": row["name"], "workflowIds": list(row["workflow_scopes"]),
+            "createdAt": row["created_at"].isoformat(),
+            "revokedAt": row["revoked_at"].isoformat() if row["revoked_at"] else None,
+        }
+
+
+    def create_credential(cursor, owner, channel, workspace, input_data):
+        name = input_data.get("name")
+        workflow_ids = input_data.get("workflowIds")
+        if not isinstance(name, str) or not 1 <= len(name.strip()) <= 100:
+            raise CredentialError(400, "Give the integration credential a name of up to 100 characters.")
+        if not isinstance(workflow_ids, list) or not 1 <= len(workflow_ids) <= 25:
+            raise CredentialError(400, "Select between 1 and 25 workflows.")
+        selected = {str(uuid_value(value)) for value in workflow_ids}
+        proof = str(uuid_value(input_data.get("scopeRequestId")))
+        cursor.execute(
+            "SELECT response_payload FROM graphql.client_async_messages WHERE request_id=%s AND client_id=%s"
+            " AND handler=%s AND operation=%s AND status='succeeded' AND expires_at>now()"
+            " AND request_payload->'payload'->>'workspaceId'=%s",
+            (proof, owner, handler_for(channel), DISCOVERY_OPERATION, str(workspace)),
+        )
+        row = cursor.fetchone()
+        if not row:
+            raise CredentialError(403, "Refresh the list of available Signal workflows.")
+        workflows = {item["id"]: item["projectId"] for item in row["response_payload"]["workflows"]}
+        if not selected <= workflows.keys():
+            raise CredentialError(403, "One or more selected workflows are unavailable.")
+        scopes = {key: workflows[key] for key in sorted(selected)}
+
+        cursor.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"signal-integrations:{owner}",))
+        cursor.execute(
+            "SELECT count(*) AS active FROM graphql.signal_integration_credentials"
+            " WHERE owner=%s AND workspace_id=%s AND release_channel=%s AND revoked_at IS NULL",
+            (owner, workspace, channel),
+        )
+        if cursor.fetchone()["active"] >= 25:
+            raise CredentialError(429, "Revoke an existing credential before creating another.")
+        credential_id = uuid4()
+        secret = f"sig_credential_{credential_id}.{secrets.token_urlsafe(32)}"
+        cursor.execute(
+            "INSERT INTO graphql.signal_integration_credentials"
+            " (id, owner, workspace_id, release_channel, name, secret_hash, workflow_scopes)"
+            " VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id,name,workflow_scopes,created_at,revoked_at",
+            (credential_id, owner, workspace, channel, name.strip(), digest(secret), Jsonb(scopes)),
+        )
+        return {"credential": credential_view(cursor.fetchone()), "secret": secret}
+
+
+    def manage(db_url, owner, input_data):
+        channel = input_data.get("channel")
+        handler_for(channel)
+        workspace = uuid_value(input_data.get("workspaceId"))
+        operation = input_data.get("operation")
+        if not GOOGLE_PRINCIPAL.fullmatch(owner):
+            raise CredentialError(403, "Use an authorized Signal account.")
+        with psycopg.connect(db_url, connect_timeout=3, row_factory=dict_row) as connection:
+            with connection.cursor() as cursor:
+                if operation == "create":
+                    return create_credential(cursor, owner, channel, workspace, input_data)
+                if operation == "revoke":
+                    credential_id = uuid_value(input_data.get("credentialId"))
+                    cursor.execute(
+                        "UPDATE graphql.signal_integration_credentials SET revoked_at=COALESCE(revoked_at,now())"
+                        " WHERE id=%s AND owner=%s AND workspace_id=%s AND release_channel=%s RETURNING id",
+                        (credential_id, owner, workspace, channel),
+                    )
+                    if not cursor.fetchone():
+                        raise CredentialError(404, "The integration credential is unavailable.")
+                    cursor.execute("DELETE FROM graphql.signal_integration_tokens WHERE credential_id=%s", (credential_id,))
+                    return {"revoked": True}
+                if operation == "list":
+                    cursor.execute(
+                        "SELECT id,name,workflow_scopes,created_at,revoked_at FROM graphql.signal_integration_credentials"
+                        " WHERE owner=%s AND workspace_id=%s AND release_channel=%s"
+                        " ORDER BY (revoked_at IS NULL) DESC, created_at DESC LIMIT 100",
+                        (owner, workspace, channel),
+                    )
+                    return {"credentials": [credential_view(row) for row in cursor.fetchall()]}
+        raise CredentialError(400, "Select a Signal credential operation.")
   publisher.py: |
     #!/usr/bin/env python3
     import hashlib
@@ -21,6 +242,8 @@ data:
 
     import psycopg
     from jsonschema import Draft202012Validator
+
+    import integration_credentials as integrations
 
     KAFKA_REQUEST_TOPIC = os.environ.get("KAFKA_REQUEST_TOPIC", "graphql.async.requests.v1").strip()
     KAFKA_RESPONSE_TOPIC = os.environ.get("KAFKA_RESPONSE_TOPIC", "graphql.async.responses.v1").strip()
@@ -481,7 +704,8 @@ data:
       return priority
 
 
-    def protected_operation_payload(input_data, request_headers, client_id, request_id, handler, operation_name, route):
+    def protected_operation_payload(input_data, request_headers, client_id, request_id, handler, operation_name, route,
+                                    integration=False):
       payload = input_data.get("payload")
       validator = PAYLOAD_SCHEMAS.get((handler, operation_name))
       if validator is None or not validator.is_valid(payload):
@@ -492,6 +716,9 @@ data:
           raise ValueError()
       except (AttributeError, ValueError, TypeError):
         raise RequestError(400, "protected operations require a canonical UUID request ID")
+      if integration:
+        # The outbox transaction authenticates the bearer and authorizes its complete workflow scope.
+        return payload
       if route.get("principal_pattern") and not re.fullmatch(route["principal_pattern"], client_id):
         raise RequestError(403, "protected operation principal did not match its policy")
       authorization = request_headers.get("authorization")
@@ -532,16 +759,25 @@ data:
       payload = input_data.get("payload")
       metadata = parse_optional_object(input_data.get("metadata"), "metadata")
       protected_route = PROTECTED_ROUTES.get(handler_name.lower())
-      if normalize_role_name(session_vars.get("x-hasura-role")) == "account_notification_devices" and (
+      active_role = normalize_role_name(session_vars.get("x-hasura-role"))
+      integration = active_role == integrations.ACCESS_ROLE
+      if integration and (
+          not protected_route
+          or handler_name.lower() not in {integrations.handler_for(channel) for channel in integrations.CHANNELS}
+          or operation_name not in integrations.WORKFLOW_OPERATIONS
+      ):
+        raise RequestError(403, "The integration role can only start and read Signal workflow runs")
+      if active_role == "account_notification_devices" and (
           not protected_route or protected_route.get("identity") != "verified_account_email"
       ):
         raise RequestError(403, "operation is unavailable to the account notification devices role")
       if protected_route:
-        active_role = normalize_role_name(session_vars.get("x-hasura-role"))
-        if active_role not in protected_route["active_roles"]:
+        if not integration and active_role not in protected_route["active_roles"]:
           raise RequestError(403, "active role is not authorized for this protected operation")
         handler_name = handler_name.lower()
-        payload = protected_operation_payload(input_data, request_headers, client_id, request_id, handler_name, operation_name, protected_route)
+        payload = protected_operation_payload(
+          input_data, request_headers, client_id, request_id, handler_name, operation_name, protected_route, integration,
+        )
         operation = PROTECTED_OPERATIONS[(handler_name, operation_name)]
         expires_at = min(expires_at, submitted_at + timedelta(seconds=protected_route["max_queue_seconds"]))
         metadata = {
@@ -642,11 +878,11 @@ data:
       return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-    def write_pending_record(db_url, request_id, client_id, message, expires_at, not_before, max_attempts):
-      outbox_payload = json.dumps(message, separators=(",", ":"), ensure_ascii=False)
+    def write_pending_record(db_url, request_id, client_id, message, expires_at, not_before, max_attempts,
+                             integration_authorization=None):
       route = message.get("route") if isinstance(message.get("route"), dict) else {}
       protected_route = PROTECTED_ROUTES.get(route.get("handler"))
-      request_payload = outbox_payload
+      request_payload = json.dumps(message, separators=(",", ":"), ensure_ascii=False)
       if protected_route and (protected_route.get("identity") == "verified_account_email" or protected_route.get("forward_verified_email") is True):
         public_payload = {key: value for key, value in message["payload"].items() if key != "verified_email"}
         request_payload = json.dumps({**message, "payload": public_payload}, separators=(",", ":"), ensure_ascii=False)
@@ -670,6 +906,12 @@ data:
       )
       with psycopg.connect(db_url, connect_timeout=10) as conn:
         conn.autocommit = False
+        outbox_message = message
+        if integration_authorization is not None:
+          with conn.cursor(row_factory=integrations.dict_row) as auth_cursor:
+            scope = integrations.check_scope(auth_cursor, integration_authorization, message)
+          outbox_message = {**message, "integration": scope}
+        outbox_payload = json.dumps(outbox_message, separators=(",", ":"), ensure_ascii=False)
         with conn.cursor() as cur:
           cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (client_id,))
           cur.execute(SELECT_EXISTING_SQL, (request_id,))
@@ -798,6 +1040,7 @@ data:
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 
@@ -805,6 +1048,13 @@ data:
         if self.path == "/healthz":
           self.send_json(200, {"ok": True})
           return
+        if self.path == "/auth/signal-integration":
+          try:
+            return self.send_json(200, integrations.authorize(get_db_url(), self.headers.get("Authorization")))
+          except integrations.CredentialError as error:
+            return self.send_json(error.status, {"message": str(error)})
+          except Exception:
+            return self.send_json(503, {"message": "Signal integration authentication is unavailable."})
         self.send_json(404, {"error": "not_found"})
 
       def do_POST(self):
@@ -813,6 +1063,8 @@ data:
           "/action/publish_async_request",
           "/action/cancel_async_operation",
           "/action/retry_async_operation",
+          "/action/signal_integration_credentials",
+          "/action/exchange_signal_integration_token",
         ):
           self.send_json(404, {"error": "not_found"})
           return
@@ -840,6 +1092,28 @@ data:
           if isinstance(payload.get("action"), dict):
             action_name = str(payload.get("action", {}).get("name") or "").strip()
 
+          role = normalize_role_name(session_vars.get("x-hasura-role"))
+          if action_path.endswith("/exchange_signal_integration_token"):
+            if role != integrations.EXCHANGE_ROLE:
+              raise RequestError(403, "A Signal integration credential is required")
+            result = integrations.exchange(get_db_url(), request_headers.get("authorization"))
+            return self.send_json(200, result)
+          if action_path.endswith("/signal_integration_credentials"):
+            if role != "user":
+              raise RequestError(403, "A signed-in Signal user is required")
+            client_id = resolve_client_id(session_vars, {})
+            handler = integrations.handler_for(input_data.get("channel"))
+            protected_operation_payload(
+              {"payload": {"workspaceId": str(integrations.uuid_value(input_data.get("workspaceId"))),
+                           "projectId": str(integrations.uuid_value(input_data.get("projectId")))}},
+              request_headers, client_id, str(uuid.uuid4()), handler, integrations.DISCOVERY_OPERATION,
+              PROTECTED_ROUTES[handler],
+            )
+            return self.send_json(200, integrations.manage(get_db_url(), client_id, input_data))
+          if role == integrations.EXCHANGE_ROLE or (
+              role == integrations.ACCESS_ROLE and not action_path.endswith("/publish_async_request")
+          ):
+            raise RequestError(403, "This operation is unavailable to Signal integration credentials")
           if action_path in ("/action/cancel_async_operation", "/action/retry_async_operation"):
             client_id = resolve_client_id(session_vars, input_data)
             operation_id = resolve_operation_id(input_data)
@@ -867,6 +1141,7 @@ data:
             expires_at=expires_at,
             not_before=not_before,
             max_attempts=max_attempts,
+            integration_authorization=(request_headers.get("authorization") or "") if role == integrations.ACCESS_ROLE else None,
           )
           if not upsert_result["inserted"]:
             if upsert_result["client_id"] != str(message["client_id"]):
@@ -896,6 +1171,8 @@ data:
               "expires_at": to_iso(expires_at),
             },
           )
+        except integrations.CredentialError as exc:
+          self.send_json(exc.status, {"message": str(exc)})
         except RequestError as exc:
           self.send_json(exc.status_code, {"message": exc.message, "request_id": request_id})
         except Exception as exc:
@@ -952,7 +1229,7 @@ spec:
       annotations:
         linkerd.io/inject: "disabled"
         reloader.stakater.com/auto: "true"
-        platform.suncoast.systems/result-actions-route-revision: "v2"
+        platform.suncoast.systems/result-actions-route-revision: "v3"
         platform.suncoast.systems/account-device-routing-revision: "v1"
         vault.hashicorp.com/agent-inject: "true"
         vault.hashicorp.com/role: "graphql-async-response-writer"

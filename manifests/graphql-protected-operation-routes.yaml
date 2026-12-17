@@ -29,6 +29,47 @@ data:
                 }
               }
             },
+            "set-routing": {
+              "operation_type": "account.notification-devices.set-routing",
+              "operation_version": "1.0.0",
+              "payload_schema": {
+                "type": "object",
+                "required": [
+                  "target"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "target": {
+                    "enum": [
+                      "all_devices",
+                      "favorite_device"
+                    ]
+                  },
+                  "favorite_device_id": {
+                    "$ref": "#/$defs/account_device_uuid"
+                  }
+                },
+                "if": {
+                  "properties": {
+                    "target": {
+                      "const": "favorite_device"
+                    }
+                  }
+                },
+                "then": {
+                  "required": [
+                    "favorite_device_id"
+                  ]
+                },
+                "else": {
+                  "not": {
+                    "required": [
+                      "favorite_device_id"
+                    ]
+                  }
+                }
+              }
+            },
             "remove": {
               "operation_type": "account.notification-devices.remove",
               "operation_version": "1.0.0",

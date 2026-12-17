@@ -127,6 +127,13 @@ data:
               "payload_schema": {
                 "$ref": "#/$defs/signalResultActions_test"
               }
+            },
+            "api-save": {
+              "operation_type": "signal.preview.result-actions.api-save",
+              "operation_version": "1.0.0",
+              "payload_schema": {
+                "$ref": "#/$defs/signalResultActions_apiSave"
+              }
             }
           }
         },
@@ -175,6 +182,13 @@ data:
               "operation_version": "1.0.0",
               "payload_schema": {
                 "$ref": "#/$defs/signalResultActions_test"
+              }
+            },
+            "api-save": {
+              "operation_type": "signal.production.result-actions.api-save",
+              "operation_version": "1.0.0",
+              "payload_schema": {
+                "$ref": "#/$defs/signalResultActions_apiSave"
               }
             }
           }
@@ -301,6 +315,50 @@ data:
             "definition": {
               "type": "object",
               "maxProperties": 4
+            }
+          }
+        },
+        "signalResultActions_apiSave": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "workspaceId",
+            "projectId",
+            "name",
+            "definition",
+            "enabled",
+            "revision"
+          ],
+          "properties": {
+            "workspaceId": {
+              "$ref": "#/$defs/account_device_uuid"
+            },
+            "projectId": {
+              "$ref": "#/$defs/account_device_uuid"
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 100
+            },
+            "definition": {
+              "type": "object",
+              "maxProperties": 4
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483646
+            },
+            "credentialHash": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[a-f0-9]{64}$"
             }
           }
         },

@@ -1447,6 +1447,13 @@ data:
                         result["allowed"] = protected_operation_is_authorized(
                             claims, payload.get("client_id"), payload.get("handler"), payload.get("operation")
                         )
+                        if result["allowed"] and route.get("forward_verified_email") is True:
+                            email = claims.get("email")
+                            if (claims.get("email_verified") is True and isinstance(email, str)
+                                    and len(email) <= 254 and re.fullmatch(r"[^@\s]+@[^@\s]+", email)):
+                                result["verified_email"] = email.lower()
+                            else:
+                                result["allowed"] = False
                 except (TypeError, ValueError, AttributeError):
                     pass
                 allowed = result["allowed"]
@@ -1804,6 +1811,7 @@ spec:
       annotations:
         platform.suncoast.systems/restart-revision: "2026-07-28-platform-deploy-gravitee-auth"
         reloader.stakater.com/auto: "true"
+        platform.suncoast.systems/result-actions-route-revision: "v1"
         vault.hashicorp.com/agent-inject: "true"
         vault.hashicorp.com/role: "graphql-gravitee-sync"
         vault.hashicorp.com/agent-inject-secret-hasura-admin: "secret/data/graphql/hasura-admin"

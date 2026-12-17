@@ -612,6 +612,7 @@ spec:
       annotations:
         linkerd.io/inject: "disabled"
         reloader.stakater.com/auto: "true"
+        platform.suncoast.systems/result-actions-route-revision: "v1"
         vault.hashicorp.com/agent-inject: "true"
         vault.hashicorp.com/role: "graphql-async-response-writer"
         vault.hashicorp.com/agent-inject-secret-kafka-async-username: "secret/data/graphql-kafka-async-username"

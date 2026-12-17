@@ -514,7 +514,7 @@ data:
         raise RequestError(503, "protected operation authorization unavailable") from None
       if decision.get("allowed") is not True:
         raise RequestError(403, "protected operation authorization was denied")
-      if route.get("identity") == "verified_account_email":
+      if route.get("identity") == "verified_account_email" or route.get("forward_verified_email") is True:
         verified_email = decision.get("verified_email")
         if not isinstance(verified_email, str) or not verified_email:
           raise RequestError(403, "a verified account email is required")
@@ -647,7 +647,7 @@ data:
       route = message.get("route") if isinstance(message.get("route"), dict) else {}
       protected_route = PROTECTED_ROUTES.get(route.get("handler"))
       request_payload = outbox_payload
-      if protected_route and protected_route.get("identity") == "verified_account_email":
+      if protected_route and (protected_route.get("identity") == "verified_account_email" or protected_route.get("forward_verified_email") is True):
         public_payload = {key: value for key, value in message["payload"].items() if key != "verified_email"}
         request_payload = json.dumps({**message, "payload": public_payload}, separators=(",", ":"), ensure_ascii=False)
       request_topic = protected_route["request_topic"] if protected_route else KAFKA_REQUEST_TOPIC
@@ -952,6 +952,7 @@ spec:
       annotations:
         linkerd.io/inject: "disabled"
         reloader.stakater.com/auto: "true"
+        platform.suncoast.systems/result-actions-route-revision: "v1"
         vault.hashicorp.com/agent-inject: "true"
         vault.hashicorp.com/role: "graphql-async-response-writer"
         vault.hashicorp.com/agent-inject-secret-db-url: "yugabyte-db/static-creds/graphql-yb-admin"

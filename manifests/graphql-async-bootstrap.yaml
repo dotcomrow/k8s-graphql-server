@@ -173,6 +173,29 @@ spec:
                 ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ,
                 ADD COLUMN IF NOT EXISTS next_attempt_at TIMESTAMPTZ;
 
+              CREATE TABLE IF NOT EXISTS graphql.signal_integration_credentials (
+                id uuid PRIMARY KEY,
+                owner text NOT NULL,
+                workspace_id uuid NOT NULL,
+                release_channel text NOT NULL CHECK (release_channel IN ('preview','production')),
+                name text NOT NULL CHECK (length(name) BETWEEN 1 AND 100),
+                secret_hash text NOT NULL CHECK (secret_hash ~ '^[a-f0-9]{64}$'),
+                workflow_scopes jsonb NOT NULL CHECK (jsonb_typeof(workflow_scopes) = 'object' AND workflow_scopes <> '{}'::jsonb),
+                created_at timestamptz NOT NULL DEFAULT now(),
+                revoked_at timestamptz
+              );
+              CREATE INDEX IF NOT EXISTS signal_integration_credentials_owner_idx
+                ON graphql.signal_integration_credentials (owner, workspace_id, release_channel, created_at DESC);
+
+              CREATE TABLE IF NOT EXISTS graphql.signal_integration_tokens (
+                credential_id uuid NOT NULL REFERENCES graphql.signal_integration_credentials(id) ON DELETE CASCADE,
+                token_hash text NOT NULL CHECK (token_hash ~ '^[a-f0-9]{64}$'),
+                expires_at timestamptz NOT NULL,
+                PRIMARY KEY (credential_id, token_hash)
+              );
+              CREATE INDEX IF NOT EXISTS signal_integration_tokens_expiry_idx
+                ON graphql.signal_integration_tokens (expires_at);
+
               CREATE TABLE IF NOT EXISTS graphql.async_operation_outbox (
                 id BIGSERIAL PRIMARY KEY,
                 request_id TEXT NOT NULL REFERENCES graphql.client_async_messages(request_id) ON DELETE CASCADE,
@@ -568,6 +591,63 @@ spec:
                 metadata_post "$(jq -n --arg role "$account_devices_role" '{
                   type: "create_action_permission",
                   args: {action: "publish_async_request", role: $role}
+                }')"
+              fi
+
+              for action in signal_integration_credentials exchange_signal_integration_token; do
+                role="user"
+                arguments='[{"name":"input","type":"json!"}]'
+                if [ "$action" = exchange_signal_integration_token ]; then
+                  role="signal_integration_exchange"
+                  arguments='[]'
+                fi
+                if ! action_exists "$action"; then
+                  metadata_post "$(jq -n --arg action "$action" --argjson arguments "$arguments" \
+                    --arg handler "http://graphql-async-request-publisher.graphql.svc.cluster.local:8080/action/$action" '{
+                    type: "create_action",
+                    args: {
+                      name: $action,
+                      definition: {
+                        type: "mutation", kind: "synchronous", timeout: 15, handler: $handler,
+                        forward_client_headers: true, arguments: $arguments, output_type: "json"
+                      },
+                      comment: "managed-by=graphql-async-bootstrap signal-integration"
+                    }
+                  }')"
+                fi
+                if ! action_permission_exists "$action" "$role"; then
+                  metadata_post "$(jq -n --arg action "$action" --arg role "$role" '{
+                    type: "create_action_permission", args: {action: $action, role: $role}
+                  }')"
+                fi
+              done
+
+              integration_role="signal_integration"
+              if ! action_permission_exists "publish_async_request" "$integration_role"; then
+                metadata_post "$(jq -n --arg role "$integration_role" '{
+                  type: "create_action_permission", args: {action: "publish_async_request", role: $role}
+                }')"
+              fi
+              if ! permission_exists "$integration_role" "select_permissions"; then
+                metadata_post "$(jq -n --arg source "${SOURCE_NAME}" --arg role "$integration_role" '{
+                  type: "pg_create_select_permission",
+                  args: {
+                    source: $source, role: $role, table: {schema: "graphql", name: "client_async_messages"},
+                    permission: {
+                      columns: ["request_id", "status", "response_payload", "error_payload"],
+                      filter: {
+                        client_id: {_eq: "X-Hasura-User-Id"},
+                        expires_at: {_gt: "now"},
+                        operation_type: {_in: [
+                          "signal.preview.result-actions.api-run", "signal.preview.result-actions.api-run-status",
+                          "signal.production.result-actions.api-run", "signal.production.result-actions.api-run-status"
+                        ]}
+                      },
+                      limit: 50,
+                      query_root_fields: ["select"],
+                      subscription_root_fields: []
+                    }
+                  }
                 }')"
               fi
 

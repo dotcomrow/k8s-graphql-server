@@ -163,3 +163,7 @@ spec:
                     RETURNING 1
                   ) SELECT count(*) FROM dropped;")"
                   echo "Removed ${purged} expired protected transport receipt(s)"
+
+                  if [ "$(psql_with_retry "SELECT to_regclass('graphql.signal_integration_tokens') IS NOT NULL;")" = "t" ]; then
+                    psql_with_retry "DELETE FROM graphql.signal_integration_tokens WHERE expires_at <= NOW();" >/dev/null
+                  fi

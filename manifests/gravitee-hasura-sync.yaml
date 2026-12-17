@@ -1280,6 +1280,32 @@ data:
         def log_message(self, format, *args):
             return
 
+        def authorize_signal_integration(self, authorization):
+            request = urllib.request.Request(
+                "http://graphql-async-request-publisher.graphql.svc.cluster.local:8080/auth/signal-integration",
+                headers={"Authorization": authorization},
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=4) as response:
+                    session = json.load(response)
+                requested_role = self.headers.get("X-Hasura-Role")
+                if requested_role and requested_role != session.get("X-Hasura-Role"):
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                body = json.dumps(session).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+            except urllib.error.HTTPError as error:
+                self.send_response(401 if error.code in (400, 401, 403) else 503)
+                self.end_headers()
+            except (OSError, ValueError):
+                self.send_response(503)
+                self.end_headers()
+
         def do_GET(self):
             if self.path == "/healthz":
                 self.send_response(200)
@@ -1326,6 +1352,8 @@ data:
                     self.end_headers()
                     return
                 token = auth_header.split(" ", 1)[1].strip()
+                if token.startswith(("sig_credential_", "sig_access_")):
+                    return self.authorize_signal_integration(auth_header)
                 claims = decode_jwt(token)
                 if not claims:
                     log(
@@ -1811,7 +1839,7 @@ spec:
       annotations:
         platform.suncoast.systems/restart-revision: "2026-07-28-platform-deploy-gravitee-auth"
         reloader.stakater.com/auto: "true"
-        platform.suncoast.systems/result-actions-route-revision: "v2"
+        platform.suncoast.systems/result-actions-route-revision: "v3"
         platform.suncoast.systems/account-device-routing-revision: "v1"
         vault.hashicorp.com/agent-inject: "true"
         vault.hashicorp.com/role: "graphql-gravitee-sync"

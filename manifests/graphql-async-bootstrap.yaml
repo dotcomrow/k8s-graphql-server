@@ -527,7 +527,7 @@ spec:
               fi
 
               account_devices_role="account_notification_devices"
-              account_devices_operation_filter='{"_in":["account.notification-devices.list","account.notification-devices.remove"]}'
+              account_devices_operation_filter='{"_in":["account.notification-devices.list","account.notification-devices.remove","account.notification-devices.set-routing"]}'
               if ! jq -e --arg source "${SOURCE_NAME}" --arg role "$account_devices_role" \
                 --argjson expected "$account_devices_operation_filter" '
                 .sources[] | select(.name == $source) | .tables[]?

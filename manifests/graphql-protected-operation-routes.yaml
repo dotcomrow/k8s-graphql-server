@@ -63,120 +63,77 @@ data:
               "operation_type": "signal.preview.result-actions.load",
               "operation_version": "1.0.0",
               "payload_schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": [
-                  "workspaceId",
-                  "projectId"
-                ],
-                "properties": {
-                  "workspaceId": {
-                    "$ref": "#/$defs/account_device_uuid"
-                  },
-                  "projectId": {
-                    "$ref": "#/$defs/account_device_uuid"
-                  }
-                }
+                "$ref": "#/$defs/signalResultActions_load"
               }
             },
             "save": {
               "operation_type": "signal.preview.result-actions.save",
               "operation_version": "1.0.0",
               "payload_schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": [
-                  "workspaceId",
-                  "projectId",
-                  "name",
-                  "definition",
-                  "revision",
-                  "enabled"
-                ],
-                "properties": {
-                  "workspaceId": {
-                    "$ref": "#/$defs/account_device_uuid"
-                  },
-                  "projectId": {
-                    "$ref": "#/$defs/account_device_uuid"
-                  },
-                  "name": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 100
-                  },
-                  "definition": {
-                    "type": "object",
-                    "maxProperties": 4
-                  },
-                  "revision": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": 2147483646
-                  },
-                  "enabled": {
-                    "type": "boolean"
-                  }
-                }
+                "$ref": "#/$defs/signalResultActions_save"
               }
             },
             "preview": {
               "operation_type": "signal.preview.result-actions.preview",
               "operation_version": "1.0.0",
               "payload_schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": [
-                  "workspaceId",
-                  "projectId",
-                  "resultId",
-                  "definition"
-                ],
-                "properties": {
-                  "workspaceId": {
-                    "$ref": "#/$defs/account_device_uuid"
-                  },
-                  "projectId": {
-                    "$ref": "#/$defs/account_device_uuid"
-                  },
-                  "resultId": {
-                    "$ref": "#/$defs/account_device_uuid"
-                  },
-                  "definition": {
-                    "type": "object",
-                    "maxProperties": 4
-                  }
-                }
+                "$ref": "#/$defs/signalResultActions_preview"
               }
             },
             "test": {
               "operation_type": "signal.preview.result-actions.test",
               "operation_version": "1.0.0",
               "payload_schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": [
-                  "workspaceId",
-                  "projectId",
-                  "resultId",
-                  "revision"
-                ],
-                "properties": {
-                  "workspaceId": {
-                    "$ref": "#/$defs/account_device_uuid"
-                  },
-                  "projectId": {
-                    "$ref": "#/$defs/account_device_uuid"
-                  },
-                  "resultId": {
-                    "$ref": "#/$defs/account_device_uuid"
-                  },
-                  "revision": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 2147483646
-                  }
-                }
+                "$ref": "#/$defs/signalResultActions_test"
+              }
+            }
+          }
+        },
+        "signal-production-result-actions": {
+          "request_topic": "signal.production.result-actions.requests.v1",
+          "response_topic": "signal.production.result-actions.responses.v1",
+          "max_queue_seconds": 60,
+          "active_roles": [
+            "user"
+          ],
+          "issuer_scope": "external",
+          "principal_pattern": "google:[A-Za-z0-9_-]{1,128}",
+          "all_memberships": [
+            "research_application_users"
+          ],
+          "any_memberships": [
+            "suncoast-research-storage-1gb",
+            "suncoast-research-storage-5gb",
+            "suncoast-research-storage-10gb"
+          ],
+          "forward_verified_email": true,
+          "operations": {
+            "load": {
+              "operation_type": "signal.production.result-actions.load",
+              "operation_version": "1.0.0",
+              "payload_schema": {
+                "$ref": "#/$defs/signalResultActions_load"
+              }
+            },
+            "save": {
+              "operation_type": "signal.production.result-actions.save",
+              "operation_version": "1.0.0",
+              "payload_schema": {
+                "$ref": "#/$defs/signalResultActions_save"
+              }
+            },
+            "preview": {
+              "operation_type": "signal.production.result-actions.preview",
+              "operation_version": "1.0.0",
+              "payload_schema": {
+                "$ref": "#/$defs/signalResultActions_preview"
+              }
+            },
+            "test": {
+              "operation_type": "signal.production.result-actions.test",
+              "operation_version": "1.0.0",
+              "payload_schema": {
+                "$ref": "#/$defs/signalResultActions_test"
               }
             }
           }
@@ -228,6 +185,110 @@ data:
         }
       },
       "schemas": {
+        "signalResultActions_load": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "workspaceId",
+            "projectId"
+          ],
+          "properties": {
+            "workspaceId": {
+              "$ref": "#/$defs/account_device_uuid"
+            },
+            "projectId": {
+              "$ref": "#/$defs/account_device_uuid"
+            }
+          }
+        },
+        "signalResultActions_save": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "workspaceId",
+            "projectId",
+            "name",
+            "definition",
+            "revision",
+            "enabled"
+          ],
+          "properties": {
+            "workspaceId": {
+              "$ref": "#/$defs/account_device_uuid"
+            },
+            "projectId": {
+              "$ref": "#/$defs/account_device_uuid"
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 100
+            },
+            "definition": {
+              "type": "object",
+              "maxProperties": 4
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483646
+            },
+            "enabled": {
+              "type": "boolean"
+            }
+          }
+        },
+        "signalResultActions_preview": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "workspaceId",
+            "projectId",
+            "resultId",
+            "definition"
+          ],
+          "properties": {
+            "workspaceId": {
+              "$ref": "#/$defs/account_device_uuid"
+            },
+            "projectId": {
+              "$ref": "#/$defs/account_device_uuid"
+            },
+            "resultId": {
+              "$ref": "#/$defs/account_device_uuid"
+            },
+            "definition": {
+              "type": "object",
+              "maxProperties": 4
+            }
+          }
+        },
+        "signalResultActions_test": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "workspaceId",
+            "projectId",
+            "resultId",
+            "revision"
+          ],
+          "properties": {
+            "workspaceId": {
+              "$ref": "#/$defs/account_device_uuid"
+            },
+            "projectId": {
+              "$ref": "#/$defs/account_device_uuid"
+            },
+            "resultId": {
+              "$ref": "#/$defs/account_device_uuid"
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483646
+            }
+          }
+        },
         "account_device_uuid": {
           "type": "string",
           "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$"

@@ -135,6 +135,27 @@ data:
                 "$ref": "#/$defs/signalResultActions_load"
               }
             },
+            "finding-load": {
+              "operation_type": "signal.preview.result-actions.finding-load",
+              "operation_version": "1.0.0",
+              "payload_schema": {
+                "$ref": "#/$defs/signalResultActions_load"
+              }
+            },
+            "finding-save": {
+              "operation_type": "signal.preview.result-actions.finding-save",
+              "operation_version": "1.0.0",
+              "payload_schema": {
+                "$ref": "#/$defs/signalFindingWorkflow_save"
+              }
+            },
+            "finding-run": {
+              "operation_type": "signal.preview.result-actions.finding-run",
+              "operation_version": "1.0.0",
+              "payload_schema": {
+                "$ref": "#/$defs/signalFindingWorkflow_run"
+              }
+            },
             "api-save": {
               "operation_type": "signal.preview.result-actions.api-save",
               "operation_version": "1.0.0",
@@ -212,6 +233,27 @@ data:
                 "$ref": "#/$defs/signalResultActions_load"
               }
             },
+            "finding-load": {
+              "operation_type": "signal.production.result-actions.finding-load",
+              "operation_version": "1.0.0",
+              "payload_schema": {
+                "$ref": "#/$defs/signalResultActions_load"
+              }
+            },
+            "finding-save": {
+              "operation_type": "signal.production.result-actions.finding-save",
+              "operation_version": "1.0.0",
+              "payload_schema": {
+                "$ref": "#/$defs/signalFindingWorkflow_save"
+              }
+            },
+            "finding-run": {
+              "operation_type": "signal.production.result-actions.finding-run",
+              "operation_version": "1.0.0",
+              "payload_schema": {
+                "$ref": "#/$defs/signalFindingWorkflow_run"
+              }
+            },
             "api-save": {
               "operation_type": "signal.production.result-actions.api-save",
               "operation_version": "1.0.0",
@@ -282,6 +324,83 @@ data:
         }
       },
       "schemas": {
+        "signalFindingWorkflow_save": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "workspaceId",
+            "projectId",
+            "name",
+            "revision",
+            "definition"
+          ],
+          "properties": {
+            "workspaceId": {
+              "$ref": "#/$defs/account_device_uuid"
+            },
+            "projectId": {
+              "$ref": "#/$defs/account_device_uuid"
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 100
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483646
+            },
+            "definition": {
+              "type": "object",
+              "required": [
+                "version",
+                "steps"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "version": {
+                  "const": 1
+                },
+                "steps": {
+                  "type": "array",
+                  "minItems": 3,
+                  "maxItems": 3,
+                  "items": {
+                    "type": "object",
+                    "maxProperties": 3
+                  }
+                }
+              }
+            }
+          }
+        },
+        "signalFindingWorkflow_run": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "workspaceId",
+            "projectId",
+            "findingId",
+            "revision"
+          ],
+          "properties": {
+            "workspaceId": {
+              "$ref": "#/$defs/account_device_uuid"
+            },
+            "projectId": {
+              "$ref": "#/$defs/account_device_uuid"
+            },
+            "findingId": {
+              "$ref": "#/$defs/account_device_uuid"
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647
+            }
+          }
+        },
         "signalResultActions_load": {
           "type": "object",
           "additionalProperties": false,

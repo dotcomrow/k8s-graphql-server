@@ -173,6 +173,55 @@ spec:
                 ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ,
                 ADD COLUMN IF NOT EXISTS next_attempt_at TIMESTAMPTZ;
 
+              CREATE TABLE IF NOT EXISTS graphql.signal_feedback_topic_owners (
+                topic_id bigint PRIMARY KEY CHECK (topic_id > 0),
+                owner_id text NOT NULL CHECK (owner_id ~ '^google:[A-Za-z0-9_-]{1,128}$'),
+                release_channel text NOT NULL CHECK (release_channel IN ('preview', 'production')),
+                created_at timestamptz NOT NULL DEFAULT now()
+              );
+
+              -- Link replies to authenticated request ownership without exposing it in Discourse.
+              CREATE OR REPLACE FUNCTION graphql.remember_signal_feedback_owner()
+              RETURNS trigger LANGUAGE plpgsql AS $$$$
+              DECLARE
+                channel text;
+                expected_topic text;
+                topic_ref text;
+              BEGIN
+                IF NEW.status <> 'succeeded' OR OLD.status = 'succeeded' OR NEW.operation IS DISTINCT FROM 'submit' THEN
+                  RETURN NEW;
+                END IF;
+                CASE NEW.handler
+                  WHEN 'signal-preview-feedback' THEN channel := 'preview';
+                  WHEN 'signal-production-feedback' THEN channel := 'production';
+                  ELSE RETURN NEW;
+                END CASE;
+                expected_topic := 'signal.' || channel || '.feedback.responses.v1';
+                IF NEW.kafka_topic IS DISTINCT FROM expected_topic
+                  OR (NEW.metadata->>'graphql_protected_reply_topic_v1') IS DISTINCT FROM expected_topic
+                  OR NEW.client_id !~ '^google:[A-Za-z0-9_-]{1,128}$' THEN
+                  RETURN NEW;
+                END IF;
+
+                topic_ref := NEW.response_payload->>'reference';
+                IF jsonb_typeof(NEW.response_payload->'reference') IS DISTINCT FROM 'string'
+                  OR topic_ref !~ '^[1-9][0-9]{0,11}$' THEN
+                  RETURN NEW;
+                END IF;
+
+                INSERT INTO graphql.signal_feedback_topic_owners (topic_id, owner_id, release_channel)
+                VALUES (topic_ref::bigint, NEW.client_id, channel)
+                ON CONFLICT (topic_id) DO NOTHING;
+                RETURN NEW;
+              END;
+              $$$$;
+
+              DROP TRIGGER IF EXISTS tr_remember_signal_feedback_owner ON graphql.client_async_messages;
+              CREATE TRIGGER tr_remember_signal_feedback_owner
+              AFTER UPDATE OF status ON graphql.client_async_messages
+              FOR EACH ROW
+              EXECUTE FUNCTION graphql.remember_signal_feedback_owner();
+
               CREATE TABLE IF NOT EXISTS graphql.signal_integration_credentials (
                 id uuid PRIMARY KEY,
                 owner text NOT NULL,
@@ -260,6 +309,7 @@ spec:
                   GRANT USAGE ON SCHEMA graphql TO graphql_admin;
                   GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE graphql.client_async_messages TO graphql_admin;
                   GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE graphql.async_operation_outbox TO graphql_admin;
+                  GRANT SELECT, INSERT ON TABLE graphql.signal_feedback_topic_owners TO graphql_admin;
                   GRANT USAGE, SELECT, UPDATE ON SEQUENCE graphql.client_async_messages_id_seq TO graphql_admin;
                   GRANT USAGE, SELECT, UPDATE ON SEQUENCE graphql.async_operation_outbox_id_seq TO graphql_admin;
                 END IF;

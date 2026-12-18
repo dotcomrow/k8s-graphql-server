@@ -84,6 +84,51 @@ data:
             }
           }
         },
+        "signal-preview-feedback": {
+          "operation": "submit",
+          "operation_type": "signal.preview.feedback.submit",
+          "operation_version": "1.0.0",
+          "request_topic": "signal.preview.feedback.requests.v1",
+          "response_topic": "signal.preview.feedback.responses.v1",
+          "max_queue_seconds": 120,
+          "active_roles": [
+            "user"
+          ],
+          "issuer_scope": "external",
+          "principal_pattern": "google:[A-Za-z0-9_-]{1,128}",
+          "all_memberships": [
+            "suncoast-research-preview-testers",
+            "suncoast-research-storage-1gb"
+          ],
+          "any_memberships": [],
+          "payload_schema": {
+            "$ref": "#/$defs/signalFeedback"
+          }
+        },
+        "signal-production-feedback": {
+          "operation": "submit",
+          "operation_type": "signal.production.feedback.submit",
+          "operation_version": "1.0.0",
+          "request_topic": "signal.production.feedback.requests.v1",
+          "response_topic": "signal.production.feedback.responses.v1",
+          "max_queue_seconds": 120,
+          "active_roles": [
+            "user"
+          ],
+          "issuer_scope": "external",
+          "principal_pattern": "google:[A-Za-z0-9_-]{1,128}",
+          "all_memberships": [
+            "research_application_users"
+          ],
+          "any_memberships": [
+            "suncoast-research-storage-1gb",
+            "suncoast-research-storage-5gb",
+            "suncoast-research-storage-10gb"
+          ],
+          "payload_schema": {
+            "$ref": "#/$defs/signalFeedback"
+          }
+        },
         "signal-preview-result-actions": {
           "request_topic": "signal.preview.result-actions.requests.v1",
           "response_topic": "signal.preview.result-actions.responses.v1",
@@ -598,6 +643,17 @@ data:
               "minimum": 1,
               "maximum": 2147483646
             }
+          }
+        },
+        "signalFeedback": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["submissionId", "kind", "subject", "message"],
+          "properties": {
+            "submissionId": {"type": "string", "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$"},
+            "kind": {"enum": ["feedback", "feature-request", "bug-report", "complaint", "other"]},
+            "subject": {"type": "string", "minLength": 5, "maxLength": 100, "pattern": "^\\S[^\\r\\n]*\\S$"},
+            "message": {"type": "string", "minLength": 20, "maxLength": 5000, "pattern": "\\S"}
           }
         },
         "account_device_uuid": {

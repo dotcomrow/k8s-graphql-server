@@ -356,3 +356,9 @@ kubectl -n graphql rollout restart deploy/cloudflared
 Register an operation in [the route configuration](manifests/graphql-protected-operation-routes.yaml) to reuse the existing GraphQL action, outbox, Kafka relay, response writer, and client subscription. Declare its handler and operation, payload schema, audience realm, membership requirements, queue lifetime, and a dedicated request and response topic pair. The publisher uses the configured topics and validates the signed principal before queuing work. The response writer binds each receipt to the stored request, owner, and reply topic.
 
 Provision exact Kafka ACLs for the GraphQL relay and response writer and the owning application worker before enabling the route. The worker owns domain authorization and durable writes. The shared cleanup job removes expired transport receipts.
+
+The `platform.app.android-release` route uses the platform operation worker
+and the existing Kafka topics. Its admission policy requires a verified
+Internal-realm identity matching the session principal. It accepts only an
+app UUID and a list, build, sign, or upload action. Store dispatches are
+never scheduled or retried automatically.

@@ -161,6 +161,21 @@ data:
           body,
           120,
         )
+      if operation == "platform.app.android-release":
+        app_id = str(payload.get("app_id") or "").strip()
+        mode = payload.get("mode")
+        if not app_id or mode not in ("list", "build", "sign", "upload"):
+          raise OperationError("INVALID_ANDROID_RELEASE", "app_id and a valid store action are required")
+        try:
+          return http_json(
+            f"{PLATFORM_DEPLOY_URL}/internal/apps/{urllib.parse.quote(app_id, safe='')}/android-release",
+            tokens["deploy"],
+            {"mode": mode, "request_id": request_id},
+            60,
+          )
+        except OperationError as error:
+          error.retryable = False
+          raise
       if operation == "platform.notification.queue":
         body = {**payload}
         body["idempotency_key"] = str(body.get("idempotency_key") or request_id)

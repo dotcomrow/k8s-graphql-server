@@ -1112,6 +1112,10 @@ data:
         return sorted(roles)
 
     PROTECTED_ROUTES = json.loads(os.environ.get("GRAPHQL_PROTECTED_OPERATION_ROUTES", "{}")).get("routes", {})
+    PROTECTED_ROUTES["internal-store-release"] = {
+        "issuer_scope": "internal",
+        "operation": "platform.app.android-release",
+    }
 
 
     def protected_route_supports_operation(route, operation):

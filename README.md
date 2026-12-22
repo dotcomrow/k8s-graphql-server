@@ -355,6 +355,27 @@ kubectl -n graphql rollout restart deploy/cloudflared
 
 Register an operation in [the route configuration](manifests/graphql-protected-operation-routes.yaml) to reuse the existing GraphQL action, outbox, Kafka relay, response writer, and client subscription. Declare its handler and operation, payload schema, audience realm, membership requirements, queue lifetime, and a dedicated request and response topic pair. The publisher uses the configured topics and validates the signed principal before queuing work. The response writer binds each receipt to the stored request, owner, and reply topic.
 
+### Internal Preview registry
+
+The Internal registry uses the existing platform operation worker for its Kafka
+requests and receives receipts through the shared GraphQL subscription. The
+normal inventory reads keep using the existing registry. The Preview inventory
+and detail actions read the separate Preview Worker and its D1 database.
+
+The publisher authorizes Auth updates and MFE promotions through the Internal
+identity policy. Add approved operators to
+`suncoast-internal-registry-preview-operators` and refresh their sessions.
+Set the worker's dedicated credential in Vault at
+`secret/data/graphql-registry-preview-writer-token`, field `value`, before
+syncing this change. The registry Preview deployment must use the same
+credential. The worker reads the mounted secret for each write so rotation does
+not require restarting it.
+
+An Auth edit must supply the saved registration revision and preserve the owning
+module. Promotion may use a prod-labelled source already present in the Preview
+registry and can write only to its Preview channel. The operation ID is the
+promotion idempotency key.
+
 Provision exact Kafka ACLs for the GraphQL relay and response writer and the owning application worker before enabling the route. The worker owns domain authorization and durable writes. The shared cleanup job removes expired transport receipts.
 
 The `platform.app.android-release` route uses the platform operation worker

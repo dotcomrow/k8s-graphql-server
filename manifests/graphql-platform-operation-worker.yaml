@@ -51,6 +51,9 @@ data:
       "RUNTIME_STATUS_URL", "http://runtime-status-service.directus.svc.cluster.local:8080"
     ).rstrip("/")
     REGISTRY_ORIGIN = "https://cloudflare-mfe-module-registry-service.suncoast.systems"
+    PREVIEW_REGISTRY_ORIGIN = "https://cloudflare-mfe-module-registry-service-preview.suncoast.systems"
+    PREVIEW_REGISTRY_TOKEN_PATH = "/var/run/secrets/preview-registry/value"
+    REGISTRY_USER_AGENT = "suncoast-graphql-platform-operation-worker/1.0"
     REGISTRY_RESPONSE_LIMIT = 256 * 1024
     REGISTRY_HISTORY_RESPONSE_LIMIT = 2 * 1024 * 1024
     REGISTRY_COLLECTIONS = {
@@ -163,7 +166,7 @@ data:
       def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
-    def read_registry_inventory(payload):
+    def read_registry_inventory(payload, origin=REGISTRY_ORIGIN):
       collection = payload.get("collection")
       if not isinstance(collection, str) or collection not in REGISTRY_COLLECTIONS:
         raise OperationError("INVALID_REGISTRY_INVENTORY", "Unknown registry collection")
@@ -180,7 +183,7 @@ data:
       params = {filter_key: filter_value, "limit": limit, "offset": offset}
       if query:
         params["q"] = query
-      body = fetch_registry(path, params)
+      body = fetch_registry(path, params, origin=origin)
       items = body.get("items") if isinstance(body, dict) else None
       total = body.get("total") if isinstance(body, dict) else None
       if (not isinstance(items, list) or len(items) > limit
@@ -196,12 +199,12 @@ data:
         "has_more": offset + limit <= 50000 and offset + len(items) < total and len(items) == limit,
       }
 
-    def fetch_registry(path, params, response_limit=REGISTRY_RESPONSE_LIMIT):
+    def fetch_registry(path, params, response_limit=REGISTRY_RESPONSE_LIMIT, *, origin=REGISTRY_ORIGIN):
       request = urllib.request.Request(
-        f"{REGISTRY_ORIGIN}{path}?{urllib.parse.urlencode(params)}",
+        f"{origin}{path}?{urllib.parse.urlencode(params)}",
         headers={
           "Accept": "application/json",
-          "User-Agent": "suncoast-graphql-platform-operation-worker/1.0",
+          "User-Agent": REGISTRY_USER_AGENT,
         },
       )
       try:
@@ -220,7 +223,7 @@ data:
       except ValueError:
         raise OperationError("INVALID_REGISTRY_RESPONSE", "The registry returned an invalid response") from None
 
-    def read_registry_detail(payload):
+    def read_registry_detail(payload, origin=REGISTRY_ORIGIN):
       collection = payload.get("collection")
       key = payload.get("key")
       if not isinstance(key, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", key) is None:
@@ -228,7 +231,7 @@ data:
       if collection == "auth-apps":
         if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,127}", key) is None:
           raise OperationError("INVALID_REGISTRY_DETAIL", "Invalid Auth app slug")
-        item = fetch_registry(f"/api/auth/apps/{key}", {})
+        item = fetch_registry(f"/api/auth/apps/{key}", {}, origin=origin)
         if not isinstance(item, dict) or item.get("slug") != key:
           raise OperationError("INVALID_REGISTRY_RESPONSE", "The registry returned an invalid app")
         fields = ("slug", "display_name", "base_url", "base_urls", "enabled", "module_key", "updated_at")
@@ -243,6 +246,7 @@ data:
         f"/api/modules/{key}",
         {"versions_limit": limit, "versions_offset": offset},
         REGISTRY_HISTORY_RESPONSE_LIMIT,
+        origin=origin,
       )
       if not isinstance(body, dict) or not isinstance(body.get("module"), dict):
         raise OperationError("INVALID_REGISTRY_RESPONSE", "The registry returned an invalid MFE")
@@ -262,11 +266,75 @@ data:
         "has_more": offset + limit <= 50000 and offset + len(versions) < total and len(versions) == limit,
       }
 
-    def dispatch(operation, payload, request_id, tokens):
+    def preview_registry_token():
+      try:
+        with open(PREVIEW_REGISTRY_TOKEN_PATH, encoding="utf-8") as handle:
+          value = handle.read(130).strip()
+      except (OSError, UnicodeError):
+        return None
+      return value if re.fullmatch(r"[A-Za-z0-9_-]{43,128}", value) else None
+
+    def write_preview_registry(operation, payload, request_id, actor, metadata, options):
+      if metadata.get("registry_preview_write_allowed") is not True:
+        raise OperationError("REGISTRY_WRITE_DENIED", "Preview registry write is not authorized")
+      if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9:._@-]{0,191}", actor):
+        raise OperationError("REGISTRY_WRITE_DENIED", "Preview registry operator is invalid")
+      try:
+        expires_at = datetime.fromisoformat(options.get("expires_at"))
+        if expires_at <= datetime.now(timezone.utc):
+          raise ValueError()
+      except (TypeError, ValueError):
+        raise OperationError("REGISTRY_WRITE_EXPIRED", "Preview registry write expired") from None
+      if operation == "platform.registry.mfe.promote":
+        if payload.get("source_channel") != "prod" or payload.get("target_channel") != "preview":
+          raise OperationError("REGISTRY_WRITE_DENIED", "Registry promotion destination must be Preview")
+        path = "/v1/internal-preview/modules/promote"
+      else:
+        path = "/v1/internal-preview/auth-apps/update"
+      token = preview_registry_token()
+      if not token:
+        raise OperationError("REGISTRY_WRITE_UNAVAILABLE", "Preview registry writer is not configured")
+      data = json.dumps(payload, separators=(",", ":")).encode()
+      if len(data) > 16384:
+        raise OperationError("INVALID_REGISTRY_WRITE", "Preview registry request is too large")
+      request = urllib.request.Request(
+        PREVIEW_REGISTRY_ORIGIN + path, data=data, method="POST", headers={
+          "Accept": "application/json",
+          "Content-Type": "application/json",
+          "Authorization": "Bearer " + token,
+          "User-Agent": REGISTRY_USER_AGENT,
+          "X-Suncoast-Registry-Actor": actor,
+          "X-Idempotency-Key": request_id,
+        },
+      )
+      try:
+        with urllib.request.build_opener(NoRegistryRedirect()).open(request, timeout=40) as response:
+          result = json.loads(response.read(16385))
+        if not isinstance(result, dict) or result.get("ok") is not True:
+          raise ValueError()
+        return result
+      except urllib.error.HTTPError as error:
+        if error.code == 409:
+          raise OperationError("REGISTRY_WRITE_CONFLICT", "Registry record changed. Refresh and try again.") from None
+        raise OperationError("REGISTRY_WRITE_REJECTED", "Preview registry rejected the write",
+                             details={"status": error.code}) from None
+      except (urllib.error.URLError, TimeoutError, ValueError):
+        raise OperationError("REGISTRY_WRITE_UNAVAILABLE", "Could not confirm the Preview registry write") from None
+
+    def dispatch(operation, payload, request_id, tokens, client_id="", metadata=None, options=None):
       if operation == "platform.registry.inventory.read":
         return read_registry_inventory(payload)
       if operation == "platform.registry.detail.read":
         return read_registry_detail(payload)
+      if operation == "platform.registry.preview.inventory.read":
+        return read_registry_inventory(payload, PREVIEW_REGISTRY_ORIGIN)
+      if operation == "platform.registry.preview.detail.read":
+        detail = read_registry_detail(payload, PREVIEW_REGISTRY_ORIGIN)
+        if (metadata or {}).get("registry_preview_write_allowed") is True and preview_registry_token():
+          detail["allowed_actions"] = ["auth-app.update"] if payload["collection"] == "auth-apps" else ["mfe.promote"]
+        return detail
+      if operation in ("platform.registry.auth-app.update", "platform.registry.mfe.promote"):
+        return write_preview_registry(operation, payload, request_id, client_id, metadata or {}, options or {})
       if operation in ("platform.app.deploy", "platform.app.destroy"):
         app_id = str(payload.get("app_id") or "").strip()
         if not app_id:
@@ -345,7 +413,7 @@ data:
         producer, request_id, client_id, "running", metadata, reply_topic,
         progress={"sequence": 1, "percent": 10, "phase": "dispatch", "message": f"Dispatching {operation}", "updated_at": iso_now()},
       )
-      result = dispatch(operation, payload, request_id, tokens)
+      result = dispatch(operation, payload, request_id, tokens, client_id, metadata, options)
       publish(
         producer, request_id, client_id, "succeeded", metadata, reply_topic,
         progress={"sequence": 2, "percent": 100, "phase": "accepted", "message": "Platform service accepted the command", "updated_at": iso_now()},
@@ -485,6 +553,11 @@ spec:
             periodSeconds: 20
           volumeMounts:
             - { name: worker-config, mountPath: /opt/config, readOnly: true }
+            - { name: preview-registry-writer, mountPath: /var/run/secrets/preview-registry, readOnly: true }
       volumes:
         - name: worker-config
           configMap: { name: graphql-platform-operation-worker, defaultMode: 0555 }
+        - name: preview-registry-writer
+          secret:
+            secretName: graphql-registry-preview-writer
+            optional: true

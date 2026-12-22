@@ -777,10 +777,11 @@ data:
       ):
         raise RequestError(403, "operation is unavailable to the account notification devices role")
       registry_operation = operation_name.lower()
-      registry_read = (
-        handler_name.lower() == "platform-operation-worker"
-        and registry_operation in ("platform.registry.inventory.read", "platform.registry.detail.read")
+      registry_read = registry_operation in (
+        "platform.registry.inventory.read", "platform.registry.detail.read",
+        "platform.registry.preview.inventory.read", "platform.registry.preview.detail.read",
       )
+      registry_write = registry_operation in ("platform.registry.auth-app.update", "platform.registry.mfe.promote")
       store_release = (
         handler_name.lower() == "platform-operation-worker"
         and operation_name.lower() == "platform.app.android-release"
@@ -807,10 +808,27 @@ data:
           "operation_version": "1.0.0",
           "max_attempts": 1,
         }
-      elif registry_read:
-        if active_role != "user":
-          raise RequestError(403, "Registry inventory requires a signed-in Internal account")
-        protected_identity_decision(request_headers, client_id, "internal-registry-read", registry_operation)
+      elif registry_read or registry_write:
+        if active_role != "user" or handler_name.lower() != "platform-operation-worker":
+          raise RequestError(403, "Registry operations require a signed-in Internal account")
+        if registry_write:
+          if not isinstance(payload, dict):
+            raise RequestError(400, "Invalid Preview registry write request")
+          if registry_operation == "platform.registry.mfe.promote" and (
+              payload.get("source_channel") != "prod" or payload.get("target_channel") != "preview"
+          ):
+            raise RequestError(403, "Registry promotion destination must be Preview")
+          try:
+            parsed_id = uuid.UUID(request_id)
+            if parsed_id.version != 4 or str(parsed_id) != request_id:
+              raise ValueError()
+          except (TypeError, ValueError, AttributeError):
+            raise RequestError(400, "Registry writes require a canonical UUID request ID") from None
+        decision = protected_identity_decision(
+          request_headers, client_id,
+          "internal-registry-preview-write" if registry_write else "internal-registry-read",
+          registry_operation,
+        )
         handler_name = "platform-operation-worker"
         operation_name = registry_operation
         expires_at = min(expires_at, submitted_at + timedelta(seconds=60))
@@ -820,6 +838,8 @@ data:
           "result_retention_seconds": 900,
           "max_attempts": 1,
         }
+        if registry_write or decision.get("registry_preview_write_allowed") is True:
+          metadata["registry_preview_write_allowed"] = True
       elif protected_route:
         if not integration and active_role not in protected_route["active_roles"]:
           raise RequestError(403, "active role is not authorized for this protected operation")
@@ -854,8 +874,8 @@ data:
       if not_before is not None:
         if store_release:
           raise RequestError(400, "Android store releases cannot be scheduled")
-        if registry_read:
-          raise RequestError(400, "Registry inventory reads cannot be scheduled")
+        if registry_read or registry_write:
+          raise RequestError(400, "Registry operations cannot be scheduled")
       if not_before is not None and not_before >= expires_at:
         raise RequestError(400, "not_before must be earlier than expires_at")
       max_attempts = metadata.get("max_attempts", input_data.get("max_attempts", 1))

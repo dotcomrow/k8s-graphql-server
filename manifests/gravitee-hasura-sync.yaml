@@ -1118,7 +1118,15 @@ data:
     }
     PROTECTED_ROUTES["internal-registry-read"] = {
         "issuer_scope": "internal",
-        "operations": ["platform.registry.inventory.read", "platform.registry.detail.read"],
+        "operations": [
+            "platform.registry.inventory.read", "platform.registry.detail.read",
+            "platform.registry.preview.inventory.read", "platform.registry.preview.detail.read",
+        ],
+    }
+    PROTECTED_ROUTES["internal-registry-preview-write"] = {
+        "issuer_scope": "internal",
+        "operations": ["platform.registry.auth-app.update", "platform.registry.mfe.promote"],
+        "all_memberships": ["suncoast-internal-registry-preview-operators"],
     }
 
 
@@ -1483,6 +1491,11 @@ data:
                         result["allowed"] = protected_operation_is_authorized(
                             claims, payload.get("client_id"), payload.get("handler"), payload.get("operation")
                         )
+                        if result["allowed"] and payload.get("operation") == "platform.registry.preview.detail.read":
+                            result["registry_preview_write_allowed"] = protected_operation_is_authorized(
+                                claims, payload.get("client_id"), "internal-registry-preview-write",
+                                "platform.registry.auth-app.update",
+                            )
                         if result["allowed"] and route.get("forward_verified_email") is True:
                             email = claims.get("email")
                             if (claims.get("email_verified") is True and isinstance(email, str)

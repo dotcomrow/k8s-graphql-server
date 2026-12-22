@@ -425,6 +425,16 @@ spec:
                 policies="externalsecrets-graphql" \
                 ttl="48h"
 
+              vault policy write "externalsecrets-graphql-registry-preview" - <<'EOF'
+              path "secret/data/graphql-registry-preview-writer-token" { capabilities = ["read"] }
+              EOF
+
+              vault write auth/${AUTH_PATH}/role/externalsecrets-graphql-registry-preview \
+                bound_service_account_names="graphql-registry-preview-secrets" \
+                bound_service_account_namespaces="graphql" \
+                policies="externalsecrets-graphql-registry-preview" \
+                ttl="1h"
+
               vault policy write "graphql" - <<'EOF'
               path "secret/data/graphql/*" { capabilities = ["read"] }
               path "secret/data/keycloak-client-id-graphql-api" { capabilities = ["read"] }

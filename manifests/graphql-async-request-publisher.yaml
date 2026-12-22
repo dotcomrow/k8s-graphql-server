@@ -704,13 +704,13 @@ data:
       return priority
 
 
-    def protected_identity_decision(request_headers, client_id, handler, operation_name):
+    def protected_identity_decision(request_headers, client_id, handler, operation_name, grant=None):
       authorization = request_headers.get("authorization")
       if not isinstance(authorization, str) or not authorization.lower().startswith("bearer "):
         raise RequestError(403, "protected operation requires an authenticated session")
       request = urllib.request.Request(
         ASYNC_POLICY_URL.rsplit("/", 1)[0] + "/protected-operation",
-        data=json.dumps({"client_id": client_id, "handler": handler, "operation": operation_name}).encode("utf-8"),
+        data=json.dumps({"client_id": client_id, "handler": handler, "operation": operation_name, "grant": grant}).encode("utf-8"),
         headers={"Authorization": authorization, "Content-Type": "application/json"},
         method="POST",
       )
@@ -784,6 +784,7 @@ data:
       registry_production_promotion = registry_operation == "platform.registry.mfe.promote-production"
       registry_preview_write = registry_operation in ("platform.registry.auth-app.update", "platform.registry.mfe.promote")
       registry_write = registry_preview_write or registry_production_promotion
+      operation_authorization = None
       store_release = (
         handler_name.lower() == "platform-operation-worker"
         and operation_name.lower() == "platform.app.android-release"
@@ -833,15 +834,19 @@ data:
               raise ValueError()
           except (TypeError, ValueError, AttributeError):
             raise RequestError(400, "Registry writes require a canonical UUID request ID") from None
+        expires_at = min(expires_at, submitted_at + timedelta(seconds=60))
+        grant = {
+          "request_id": request_id, "expires_at": int(expires_at.timestamp()), "resource": payload,
+        } if registry_production_promotion else None
         decision = protected_identity_decision(
           request_headers, client_id,
           ("internal-registry-production-promote" if registry_production_promotion else
            "internal-registry-preview-write" if registry_preview_write else "internal-registry-read"),
           registry_operation,
+          grant,
         )
         handler_name = "platform-operation-worker"
         operation_name = registry_operation
-        expires_at = min(expires_at, submitted_at + timedelta(seconds=60))
         metadata = {
           "operation_type": f"internal.{operation_name}",
           "operation_version": "1.0.0",
@@ -850,8 +855,12 @@ data:
         }
         if registry_preview_write or decision.get("registry_preview_write_allowed") is True:
           metadata["registry_preview_write_allowed"] = True
-        if registry_production_promotion or decision.get("registry_production_promotion_allowed") is True:
+        if decision.get("registry_production_promotion_allowed") is True:
           metadata["registry_production_promotion_allowed"] = True
+        if registry_production_promotion:
+          operation_authorization = decision.get("operation_authorization")
+          if not isinstance(operation_authorization, str) or not 1 <= len(operation_authorization) <= 4096:
+            raise RequestError(503, "Production promotion authorization unavailable")
       elif protected_route:
         if not integration and active_role not in protected_route["active_roles"]:
           raise RequestError(403, "active role is not authorized for this protected operation")
@@ -941,7 +950,7 @@ data:
         message["trace"] = trace
       if action_name:
         message["action"] = action_name
-      return message, submitted_at, expires_at, not_before, max_attempts
+      return message, submitted_at, expires_at, not_before, max_attempts, operation_authorization
 
 
     def get_db_url():
@@ -965,7 +974,7 @@ data:
 
 
     def write_pending_record(db_url, request_id, client_id, message, expires_at, not_before, max_attempts,
-                             integration_authorization=None):
+                             integration_authorization=None, operation_authorization=None):
       route = message.get("route") if isinstance(message.get("route"), dict) else {}
       protected_route = PROTECTED_ROUTES.get(route.get("handler"))
       request_payload = json.dumps(message, separators=(",", ":"), ensure_ascii=False)
@@ -992,11 +1001,12 @@ data:
       )
       with psycopg.connect(db_url, connect_timeout=10) as conn:
         conn.autocommit = False
-        outbox_message = message
+        # The grant belongs only in the private outbox and Kafka message, never in request_payload.
+        outbox_message = {**message, "operation_authorization": operation_authorization} if operation_authorization else message
         if integration_authorization is not None:
           with conn.cursor(row_factory=integrations.dict_row) as auth_cursor:
             scope = integrations.check_scope(auth_cursor, integration_authorization, message)
-          outbox_message = {**message, "integration": scope}
+          outbox_message = {**outbox_message, "integration": scope}
         outbox_payload = json.dumps(outbox_message, separators=(",", ":"), ensure_ascii=False)
         with conn.cursor() as cur:
           cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (client_id,))
@@ -1208,7 +1218,7 @@ data:
             self.send_json(200, result)
             return
 
-          message, submitted_at, expires_at, not_before, max_attempts = build_message_spec(
+          message, submitted_at, expires_at, not_before, max_attempts, operation_authorization = build_message_spec(
             action_name=action_name,
             input_data=input_data,
             session_vars=session_vars,
@@ -1228,6 +1238,7 @@ data:
             not_before=not_before,
             max_attempts=max_attempts,
             integration_authorization=(request_headers.get("authorization") or "") if role == integrations.ACCESS_ROLE else None,
+            operation_authorization=operation_authorization,
           )
           if not upsert_result["inserted"]:
             if upsert_result["client_id"] != str(message["client_id"]):
@@ -1317,6 +1328,7 @@ spec:
         reloader.stakater.com/auto: "true"
         platform.suncoast.systems/result-actions-route-revision: "v4"
         platform.suncoast.systems/account-device-routing-revision: "v1"
+        platform.suncoast.systems/operation-authorization-revision: "v1"
         vault.hashicorp.com/agent-inject: "true"
         vault.hashicorp.com/role: "graphql-async-response-writer"
         vault.hashicorp.com/agent-inject-secret-db-url: "yugabyte-db/static-creds/graphql-yb-admin"

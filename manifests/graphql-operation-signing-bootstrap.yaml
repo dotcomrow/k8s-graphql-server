@@ -1,0 +1,60 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: graphql-operation-signing-bootstrap
+  namespace: vault
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation,HookSucceeded
+spec:
+  backoffLimit: 1
+  activeDeadlineSeconds: 90
+  template:
+    metadata:
+      annotations:
+        linkerd.io/inject: "disabled"
+    spec:
+      serviceAccountName: graphql-vault-bootstrap
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      volumes:
+        - name: bootstrap-token
+          secret:
+            secretName: vault-root-token
+      containers:
+        - name: bootstrap
+          image: hashicorp/vault:1.15.4
+          env:
+            - name: VAULT_ADDR
+              value: http://vault.vault.svc.cluster.local:8200
+          volumeMounts:
+            - name: bootstrap-token
+              mountPath: /vault/bootstrap
+              readOnly: true
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              for name in VAULT_TOKEN token root-token root_token; do
+                if [ -s "/vault/bootstrap/${name}" ]; then
+                  export VAULT_TOKEN="$(cat "/vault/bootstrap/${name}")"
+                  break
+                fi
+              done
+              test -n "${VAULT_TOKEN:-}"
+              mounts="$(vault secrets list)"
+              if ! printf '%s\n' "${mounts}" | awk '$1 == "graphql-operation-signing/" && $2 == "transit" { found=1 } END { exit !found }'; then
+                vault secrets enable -path=graphql-operation-signing transit
+              fi
+              vault write graphql-operation-signing/keys/production-operations \
+                type=rsa-2048 exportable=false allow_plaintext_backup=false >/dev/null
+              vault policy write graphql-operation-signer - >/dev/null <<'EOF'
+              path "graphql-operation-signing/sign/production-operations" { capabilities = ["update"] }
+              EOF
+              vault write auth/kubernetes/role/graphql-operation-signer \
+                bound_service_account_names=graphql-gravitee-sync \
+                bound_service_account_namespaces=graphql \
+                audience=vault \
+                token_policies=graphql-operation-signer \
+                token_no_default_policy=true token_type=service token_num_uses=1 \
+                token_ttl=2m token_max_ttl=2m >/dev/null
+              echo "Operation signing key is ready."

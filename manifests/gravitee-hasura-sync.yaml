@@ -85,6 +85,14 @@ data:
     CLAIMS_NAMESPACE = "https://hasura.io/jwt/claims"
     CLAIMS_PARENT = "https://hasura"
     CLAIMS_CHILD = "io/jwt/claims"
+    OPERATION_VAULT_ADDR = os.environ.get("OPERATION_VAULT_ADDR", "http://vault.vault.svc.cluster.local:8200").rstrip("/")
+    OPERATION_SIGNER_IDENTITY_PATH = "/var/run/secrets/operation-signer/token"
+    OPERATION_SIGNING_PATH = "graphql-operation-signing/sign/production-operations"
+    OPERATION_SIGNING_KEY_VERSION = int(os.environ.get("OPERATION_SIGNING_KEY_VERSION", "1"))
+    OPERATION_GRANT_ISSUER = "suncoast:graphql:operations"
+    PRODUCTION_PROMOTION = "platform.registry.mfe.promote-production"
+    PRODUCTION_REGISTRY_AUDIENCE = "suncoast:mfe-registry:production"
+    OPERATION_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 
     _jwks_clients = {}
     _aud_cache = {"value": None, "loaded_at": 0.0}
@@ -1128,6 +1136,11 @@ data:
         "operations": ["platform.registry.auth-app.update", "platform.registry.mfe.promote"],
         "all_memberships": ["suncoast-internal-registry-preview-operators"],
     }
+    PROTECTED_ROUTES["internal-registry-production-promote"] = {
+        "issuer_scope": "internal",
+        "operation": "platform.registry.mfe.promote-production",
+        "required_keycloak_role": "mfe-registry-access",
+    }
 
 
     def protected_route_supports_operation(route, operation):
@@ -1148,6 +1161,10 @@ data:
             or not isinstance(principal, str) or not principal or principal != claims.get("suncoast_identity_id")
         ):
             return False
+        registry_role = route.get("required_keycloak_role")
+        if registry_role:
+            role_claims = {**claims, "roles": claims.get("suncoast_roles")}
+            return registry_role in extract_jwt_roles(role_claims)
         suncoast = claims.get("suncoast")
         role_sources = [claims.get("suncoast_roles"), claims.get("suncoastRoles")]
         if isinstance(suncoast, dict):
@@ -1160,6 +1177,92 @@ data:
         required = set(route.get("all_memberships", []))
         alternatives = set(route.get("any_memberships", []))
         return required <= roles and (not alternatives or bool(alternatives & roles))
+
+
+    class OperationSigningUnavailable(Exception):
+        pass
+
+
+    class NoVaultRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+
+    def operation_vault_request(path, payload, token=None):
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["X-Vault-Token"] = token
+        request = urllib.request.Request(
+            f"{OPERATION_VAULT_ADDR}/v1/{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+        )
+        with urllib.request.build_opener(NoVaultRedirect()).open(request, timeout=1.5) as response:
+            return json.loads(response.read(65536))
+
+
+    def operation_signing_token():
+        with open(OPERATION_SIGNER_IDENTITY_PATH, encoding="utf-8") as handle:
+            identity = handle.read(8192).strip()
+        if not identity:
+            raise ValueError("Vault workload identity is unavailable.")
+        result = operation_vault_request("auth/kubernetes/login", {"role": "graphql-operation-signer", "jwt": identity})
+        token = result["auth"]["client_token"]
+        if not isinstance(token, str) or not token:
+            raise ValueError("Vault signing credential is unavailable.")
+        return token
+
+
+    def encode_operation_claims(value):
+        return base64.urlsafe_b64encode(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).rstrip(b"=")
+
+
+    def sign_operation_authorization(principal, operation, audience, grant, user_expiration):
+        now = int(time.time())
+        expires_at = min(grant["expires_at"], int(user_expiration), now + 60)
+        if expires_at <= now:
+            raise ValueError("Operation authorization has expired.")
+        try:
+            token = operation_signing_token()
+            version = OPERATION_SIGNING_KEY_VERSION
+            if not 1 <= version <= 9999999999:
+                raise ValueError("Operation signing key version is invalid.")
+            header = encode_operation_claims({"alg": "RS256", "typ": "suncoast-operation+jwt", "kid": f"v{version}"})
+            body = encode_operation_claims({
+                "iss": OPERATION_GRANT_ISSUER, "aud": audience, "sub": principal,
+                "jti": grant["request_id"], "iat": now, "exp": expires_at,
+                "operation": operation, "resource": grant["resource"],
+            })
+            signed = header + b"." + body
+            response = operation_vault_request(OPERATION_SIGNING_PATH, {
+                "input": base64.b64encode(signed).decode("ascii"),
+                "key_version": version,
+                "hash_algorithm": "sha2-256",
+                "signature_algorithm": "pkcs1v15",
+            }, token)["data"]
+            prefix, signed_version, encoded = response["signature"].split(":", 2)
+            if prefix != "vault" or signed_version != f"v{version}":
+                raise ValueError("Unexpected operation signing key.")
+            signature = base64.urlsafe_b64encode(base64.b64decode(encoded, validate=True)).rstrip(b"=")
+            return (signed + b"." + signature).decode("ascii")
+        except (OSError, ValueError, KeyError, TypeError):
+            raise OperationSigningUnavailable() from None
+
+
+    def production_promotion_authorization(principal, grant, user_expiration):
+        if not isinstance(grant, dict) or type(grant.get("expires_at")) is not int:
+            raise ValueError("Expected an expiring production promotion request.")
+        request_id = grant.get("request_id")
+        resource = grant.get("resource")
+        if not isinstance(request_id, str) or not OPERATION_UUID.fullmatch(request_id):
+            raise ValueError("Expected a production promotion request ID.")
+        if (not isinstance(resource, dict)
+                or set(resource) != {"module_key", "module_version", "source_channel", "target_channel"}
+                or resource["source_channel"] != "preview" or resource["target_channel"] != "prod"
+                or any(not isinstance(resource[key], str) or not 1 <= len(resource[key]) <= 128
+                       for key in ("module_key", "module_version"))):
+            raise ValueError("Expected a specific release and Production destination.")
+        return sign_operation_authorization(principal, PRODUCTION_PROMOTION, PRODUCTION_REGISTRY_AUDIENCE, grant, user_expiration)
 
     def build_session_vars(hasura_claims, jwt_roles, traceparent, tracestate, baggage, requested_role=None):
         session = {}
@@ -1496,6 +1599,15 @@ data:
                                 claims, payload.get("client_id"), "internal-registry-preview-write",
                                 "platform.registry.auth-app.update",
                             )
+                        if result["allowed"] and payload.get("operation") == "platform.registry.detail.read":
+                            result["registry_production_promotion_allowed"] = protected_operation_is_authorized(
+                                claims, payload.get("client_id"), "internal-registry-production-promote",
+                                "platform.registry.mfe.promote-production",
+                            )
+                        if result["allowed"] and payload.get("operation") == PRODUCTION_PROMOTION:
+                            result["operation_authorization"] = production_promotion_authorization(
+                                payload["client_id"], payload.get("grant"), claims["exp"],
+                            )
                         if result["allowed"] and route.get("forward_verified_email") is True:
                             email = claims.get("email")
                             if (claims.get("email_verified") is True and isinstance(email, str)
@@ -1504,7 +1616,15 @@ data:
                             else:
                                 result["allowed"] = False
                 except (TypeError, ValueError, AttributeError):
-                    pass
+                    result = {"allowed": False}
+                except OperationSigningUnavailable:
+                    response = json.dumps({"allowed": False, "error": "Operation signing is unavailable."}).encode("utf-8")
+                    self.send_response(503)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(response)))
+                    self.end_headers()
+                    self.wfile.write(response)
+                    return
                 allowed = result["allowed"]
                 response = json.dumps(result).encode("utf-8")
                 self.send_response(200 if allowed else 403)
@@ -1966,6 +2086,9 @@ spec:
           volumeMounts:
             - name: script
               mountPath: /app
+            - name: operation-signer
+              mountPath: /var/run/secrets/operation-signer
+              readOnly: true
           command: ["/bin/sh","-c"]
           args:
             - |
@@ -1988,6 +2111,13 @@ spec:
         - name: script
           configMap:
             name: graphql-gravitee-sync
+        - name: operation-signer
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: vault
+                  expirationSeconds: 600
+                  path: token
             defaultMode: 0755
 ---
 apiVersion: v1

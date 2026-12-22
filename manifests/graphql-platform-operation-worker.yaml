@@ -264,41 +264,51 @@ data:
         ],
         "total": total,
         "has_more": offset + limit <= 50000 and offset + len(versions) < total and len(versions) == limit,
+        **({"queued_production_promotion": True}
+           if origin == REGISTRY_ORIGIN and body.get("queued_production_promotion") is True else {}),
       }
 
-    def preview_registry_token():
+    def registry_token(path):
       try:
-        with open(PREVIEW_REGISTRY_TOKEN_PATH, encoding="utf-8") as handle:
+        with open(path, encoding="utf-8") as handle:
           value = handle.read(130).strip()
       except (OSError, UnicodeError):
         return None
       return value if re.fullmatch(r"[A-Za-z0-9_-]{43,128}", value) else None
 
-    def write_preview_registry(operation, payload, request_id, actor, metadata, options):
-      if metadata.get("registry_preview_write_allowed") is not True:
-        raise OperationError("REGISTRY_WRITE_DENIED", "Preview registry write is not authorized")
+    def write_registry(operation, payload, request_id, actor, metadata, options, authorization):
+      production = operation == "platform.registry.mfe.promote-production"
+      if not production and metadata.get("registry_preview_write_allowed") is not True:
+        raise OperationError("REGISTRY_WRITE_DENIED", "Registry write is not authorized")
       if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9:._@-]{0,191}", actor):
-        raise OperationError("REGISTRY_WRITE_DENIED", "Preview registry operator is invalid")
+        raise OperationError("REGISTRY_WRITE_DENIED", "Registry operator is invalid")
       try:
         expires_at = datetime.fromisoformat(options.get("expires_at"))
         if expires_at <= datetime.now(timezone.utc):
           raise ValueError()
       except (TypeError, ValueError):
-        raise OperationError("REGISTRY_WRITE_EXPIRED", "Preview registry write expired") from None
-      if operation == "platform.registry.mfe.promote":
+        raise OperationError("REGISTRY_WRITE_EXPIRED", "Registry write expired") from None
+      if production:
+        if payload.get("source_channel") != "preview" or payload.get("target_channel") != "prod":
+          raise OperationError("REGISTRY_WRITE_DENIED", "Production promotion requires a saved Preview release")
+        if not isinstance(authorization, str) or not 1 <= len(authorization) <= 4096:
+          raise OperationError("REGISTRY_WRITE_DENIED", "Production promotion requires signed authorization")
+        path = "/v1/internal-production/modules/promote"
+      elif operation == "platform.registry.mfe.promote":
         if payload.get("source_channel") != "prod" or payload.get("target_channel") != "preview":
           raise OperationError("REGISTRY_WRITE_DENIED", "Registry promotion destination must be Preview")
         path = "/v1/internal-preview/modules/promote"
       else:
         path = "/v1/internal-preview/auth-apps/update"
-      token = preview_registry_token()
+      token = authorization if production else registry_token(PREVIEW_REGISTRY_TOKEN_PATH)
       if not token:
-        raise OperationError("REGISTRY_WRITE_UNAVAILABLE", "Preview registry writer is not configured")
+        raise OperationError("REGISTRY_WRITE_UNAVAILABLE", "Registry writer is not configured")
       data = json.dumps(payload, separators=(",", ":")).encode()
       if len(data) > 16384:
-        raise OperationError("INVALID_REGISTRY_WRITE", "Preview registry request is too large")
+        raise OperationError("INVALID_REGISTRY_WRITE", "Registry request is too large")
+      origin = REGISTRY_ORIGIN if production else PREVIEW_REGISTRY_ORIGIN
       request = urllib.request.Request(
-        PREVIEW_REGISTRY_ORIGIN + path, data=data, method="POST", headers={
+        origin + path, data=data, method="POST", headers={
           "Accept": "application/json",
           "Content-Type": "application/json",
           "Authorization": "Bearer " + token,
@@ -316,25 +326,31 @@ data:
       except urllib.error.HTTPError as error:
         if error.code == 409:
           raise OperationError("REGISTRY_WRITE_CONFLICT", "Registry record changed. Refresh and try again.") from None
-        raise OperationError("REGISTRY_WRITE_REJECTED", "Preview registry rejected the write",
+        raise OperationError("REGISTRY_WRITE_REJECTED", "Registry rejected the write",
                              details={"status": error.code}) from None
       except (urllib.error.URLError, TimeoutError, ValueError):
-        raise OperationError("REGISTRY_WRITE_UNAVAILABLE", "Could not confirm the Preview registry write") from None
+        raise OperationError("REGISTRY_WRITE_UNAVAILABLE", "Could not confirm the registry write") from None
 
-    def dispatch(operation, payload, request_id, tokens, client_id="", metadata=None, options=None):
+    def dispatch(operation, payload, request_id, tokens, client_id="", metadata=None, options=None, authorization=None):
       if operation == "platform.registry.inventory.read":
         return read_registry_inventory(payload)
       if operation == "platform.registry.detail.read":
-        return read_registry_detail(payload)
+        detail = read_registry_detail(payload)
+        production_promotion_available = detail.pop("queued_production_promotion", False)
+        if (payload["collection"] == "modules"
+            and (metadata or {}).get("registry_production_promotion_allowed") is True
+            and production_promotion_available):
+          detail["allowed_actions"] = ["mfe.promote-production"]
+        return detail
       if operation == "platform.registry.preview.inventory.read":
         return read_registry_inventory(payload, PREVIEW_REGISTRY_ORIGIN)
       if operation == "platform.registry.preview.detail.read":
         detail = read_registry_detail(payload, PREVIEW_REGISTRY_ORIGIN)
-        if (metadata or {}).get("registry_preview_write_allowed") is True and preview_registry_token():
+        if (metadata or {}).get("registry_preview_write_allowed") is True and registry_token(PREVIEW_REGISTRY_TOKEN_PATH):
           detail["allowed_actions"] = ["auth-app.update"] if payload["collection"] == "auth-apps" else ["mfe.promote"]
         return detail
-      if operation in ("platform.registry.auth-app.update", "platform.registry.mfe.promote"):
-        return write_preview_registry(operation, payload, request_id, client_id, metadata or {}, options or {})
+      if operation in ("platform.registry.auth-app.update", "platform.registry.mfe.promote", "platform.registry.mfe.promote-production"):
+        return write_registry(operation, payload, request_id, client_id, metadata or {}, options or {}, authorization)
       if operation in ("platform.app.deploy", "platform.app.destroy"):
         app_id = str(payload.get("app_id") or "").strip()
         if not app_id:
@@ -413,7 +429,7 @@ data:
         producer, request_id, client_id, "running", metadata, reply_topic,
         progress={"sequence": 1, "percent": 10, "phase": "dispatch", "message": f"Dispatching {operation}", "updated_at": iso_now()},
       )
-      result = dispatch(operation, payload, request_id, tokens, client_id, metadata, options)
+      result = dispatch(operation, payload, request_id, tokens, client_id, metadata, options, envelope.get("operation_authorization"))
       publish(
         producer, request_id, client_id, "succeeded", metadata, reply_topic,
         progress={"sequence": 2, "percent": 100, "phase": "accepted", "message": "Platform service accepted the command", "updated_at": iso_now()},
@@ -505,6 +521,7 @@ spec:
       annotations:
         linkerd.io/inject: "disabled"
         reloader.stakater.com/auto: "true"
+        platform.suncoast.systems/operation-authorization-revision: "v1"
         vault.hashicorp.com/agent-inject: "true"
         vault.hashicorp.com/role: "graphql-platform-operation-worker"
         vault.hashicorp.com/agent-inject-secret-kafka-async-username: "secret/data/graphql-kafka-async-username"

@@ -776,9 +776,10 @@ data:
           not protected_route or protected_route.get("identity") != "verified_account_email"
       ):
         raise RequestError(403, "operation is unavailable to the account notification devices role")
+      registry_operation = operation_name.lower()
       registry_read = (
         handler_name.lower() == "platform-operation-worker"
-        and operation_name.lower() == "platform.registry.inventory.read"
+        and registry_operation in ("platform.registry.inventory.read", "platform.registry.detail.read")
       )
       store_release = (
         handler_name.lower() == "platform-operation-worker"
@@ -808,15 +809,13 @@ data:
         }
       elif registry_read:
         if active_role != "user":
-          raise RequestError(403, "Registry inventory requires a signed-in account")
-        required_role = "mfe-registry-access"
-        ensure_required_role_granted(session_vars, required_role)
+          raise RequestError(403, "Registry inventory requires a signed-in Internal account")
+        protected_identity_decision(request_headers, client_id, "internal-registry-read", registry_operation)
         handler_name = "platform-operation-worker"
-        operation_name = "platform.registry.inventory.read"
-        authorize_async_route(session_vars, handler_name, operation_name, required_role=required_role)
+        operation_name = registry_operation
         expires_at = min(expires_at, submitted_at + timedelta(seconds=60))
         metadata = {
-          "operation_type": "internal.platform.registry.inventory.read",
+          "operation_type": f"internal.{operation_name}",
           "operation_version": "1.0.0",
           "result_retention_seconds": 900,
           "max_attempts": 1,

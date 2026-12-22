@@ -1116,6 +1116,10 @@ data:
         "issuer_scope": "internal",
         "operation": "platform.app.android-release",
     }
+    PROTECTED_ROUTES["internal-registry-read"] = {
+        "issuer_scope": "internal",
+        "operations": ["platform.registry.inventory.read", "platform.registry.detail.read"],
+    }
 
 
     def protected_route_supports_operation(route, operation):

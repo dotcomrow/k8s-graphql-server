@@ -14,6 +14,7 @@ data:
     #!/usr/bin/env python3
     import json
     import os
+    import re
     import signal
     import socket
     import time
@@ -50,7 +51,8 @@ data:
       "RUNTIME_STATUS_URL", "http://runtime-status-service.directus.svc.cluster.local:8080"
     ).rstrip("/")
     REGISTRY_ORIGIN = "https://cloudflare-mfe-module-registry-service.suncoast.systems"
-    REGISTRY_RESPONSE_LIMIT = 262144
+    REGISTRY_RESPONSE_LIMIT = 256 * 1024
+    REGISTRY_HISTORY_RESPONSE_LIMIT = 2 * 1024 * 1024
     REGISTRY_COLLECTIONS = {
       "auth-apps": (
         "/api/auth/apps", "enabled", ("all", "enabled", "disabled"),
@@ -178,25 +180,7 @@ data:
       params = {filter_key: filter_value, "limit": limit, "offset": offset}
       if query:
         params["q"] = query
-      request = urllib.request.Request(
-        f"{REGISTRY_ORIGIN}{path}?{urllib.parse.urlencode(params)}",
-        headers={"Accept": "application/json"},
-      )
-      try:
-        with urllib.request.build_opener(NoRegistryRedirect()).open(request, timeout=10) as response:
-          raw = response.read(REGISTRY_RESPONSE_LIMIT + 1)
-        if len(raw) > REGISTRY_RESPONSE_LIMIT:
-          raise ValueError("response size limit")
-        body = json.loads(raw)
-      except urllib.error.HTTPError as error:
-        raise OperationError(
-          "REGISTRY_UNAVAILABLE", "The registry is unavailable",
-          retryable=error.code >= 500 or error.code == 429,
-        ) from None
-      except (urllib.error.URLError, TimeoutError):
-        raise OperationError("REGISTRY_UNAVAILABLE", "The registry is unavailable", retryable=True) from None
-      except ValueError:
-        raise OperationError("INVALID_REGISTRY_RESPONSE", "The registry returned an invalid response") from None
+      body = fetch_registry(path, params)
       items = body.get("items") if isinstance(body, dict) else None
       total = body.get("total") if isinstance(body, dict) else None
       if (not isinstance(items, list) or len(items) > limit
@@ -212,9 +196,74 @@ data:
         "has_more": offset + limit <= 50000 and offset + len(items) < total and len(items) == limit,
       }
 
+    def fetch_registry(path, params, response_limit=REGISTRY_RESPONSE_LIMIT):
+      request = urllib.request.Request(
+        f"{REGISTRY_ORIGIN}{path}?{urllib.parse.urlencode(params)}",
+        headers={"Accept": "application/json"},
+      )
+      try:
+        with urllib.request.build_opener(NoRegistryRedirect()).open(request, timeout=10) as response:
+          raw = response.read(response_limit + 1)
+        if len(raw) > response_limit:
+          raise ValueError("response size limit")
+        return json.loads(raw)
+      except urllib.error.HTTPError as error:
+        raise OperationError(
+          "REGISTRY_UNAVAILABLE", "The registry is unavailable",
+          retryable=error.code >= 500 or error.code == 429,
+        ) from None
+      except (urllib.error.URLError, TimeoutError):
+        raise OperationError("REGISTRY_UNAVAILABLE", "The registry is unavailable", retryable=True) from None
+      except ValueError:
+        raise OperationError("INVALID_REGISTRY_RESPONSE", "The registry returned an invalid response") from None
+
+    def read_registry_detail(payload):
+      collection = payload.get("collection")
+      key = payload.get("key")
+      if not isinstance(key, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", key) is None:
+        raise OperationError("INVALID_REGISTRY_DETAIL", "Invalid registry key")
+      if collection == "auth-apps":
+        if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,127}", key) is None:
+          raise OperationError("INVALID_REGISTRY_DETAIL", "Invalid Auth app slug")
+        item = fetch_registry(f"/api/auth/apps/{key}", {})
+        if not isinstance(item, dict) or item.get("slug") != key:
+          raise OperationError("INVALID_REGISTRY_RESPONSE", "The registry returned an invalid app")
+        fields = ("slug", "display_name", "base_url", "base_urls", "enabled", "module_key", "updated_at")
+        return {"item": {field: item.get(field) for field in fields}}
+      if collection != "modules":
+        raise OperationError("INVALID_REGISTRY_DETAIL", "Unknown registry collection")
+      offset = payload.get("offset", 0)
+      limit = 10
+      if type(offset) is not int or not 0 <= offset <= 50000:
+        raise OperationError("INVALID_REGISTRY_DETAIL", "Invalid registry history page")
+      body = fetch_registry(
+        f"/api/modules/{key}",
+        {"versions_limit": limit, "versions_offset": offset},
+        REGISTRY_HISTORY_RESPONSE_LIMIT,
+      )
+      if not isinstance(body, dict) or not isinstance(body.get("module"), dict):
+        raise OperationError("INVALID_REGISTRY_RESPONSE", "The registry returned an invalid MFE")
+      versions = body.get("versions")
+      total = body.get("versions_total")
+      if (not isinstance(versions, list) or len(versions) > limit
+          or any(not isinstance(row, dict) for row in versions) or type(total) is not int or total < 0
+          or body["module"].get("module_key") != key):
+        raise OperationError("INVALID_REGISTRY_RESPONSE", "The registry returned invalid version history")
+      fields = ("module_version", "channel", "published_at")
+      return {
+        "versions": [
+          {field: row[field] for field in fields if isinstance(row.get(field), str)}
+          for row in versions
+        ],
+        "total": total,
+        "has_more": offset + limit <= 50000 and offset + len(versions) < total and len(versions) == limit,
+      }
+
     def dispatch(operation, payload, request_id, tokens):
       if operation == "platform.registry.inventory.read":
         return read_registry_inventory(payload)
+      if operation == "platform.registry.detail.read":
+        return read_registry_detail(payload)
       if operation in ("platform.app.deploy", "platform.app.destroy"):
         app_id = str(payload.get("app_id") or "").strip()
         if not app_id:

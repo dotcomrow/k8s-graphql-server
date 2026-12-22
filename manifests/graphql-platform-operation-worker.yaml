@@ -49,6 +49,18 @@ data:
     RUNTIME_STATUS_URL = os.environ.get(
       "RUNTIME_STATUS_URL", "http://runtime-status-service.directus.svc.cluster.local:8080"
     ).rstrip("/")
+    REGISTRY_ORIGIN = "https://cloudflare-mfe-module-registry-service.suncoast.systems"
+    REGISTRY_RESPONSE_LIMIT = 262144
+    REGISTRY_COLLECTIONS = {
+      "auth-apps": (
+        "/api/auth/apps", "enabled", ("all", "enabled", "disabled"),
+        ("slug", "display_name", "enabled", "module_key"),
+      ),
+      "modules": (
+        "/api/modules", "channel", ("all", "preview", "prod"),
+        ("module_key", "provider", "component_type", "latest_version_preview", "latest_version_prod"),
+      ),
+    }
     RUNNING = True
 
     class OperationError(Exception):
@@ -145,7 +157,64 @@ data:
       except (urllib.error.URLError, TimeoutError) as error:
         raise OperationError("PLATFORM_SERVICE_UNAVAILABLE", str(error), retryable=True) from error
 
+    class NoRegistryRedirect(urllib.request.HTTPRedirectHandler):
+      def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+    def read_registry_inventory(payload):
+      collection = payload.get("collection")
+      if not isinstance(collection, str) or collection not in REGISTRY_COLLECTIONS:
+        raise OperationError("INVALID_REGISTRY_INVENTORY", "Unknown registry collection")
+      path, filter_key, filters, fields = REGISTRY_COLLECTIONS[collection]
+      limit = payload.get("limit", 20)
+      offset = payload.get("offset", 0)
+      filter_value = payload.get("filter", "all")
+      query = payload.get("query", "")
+      if (type(limit) is not int or not 1 <= limit <= 25
+          or type(offset) is not int or not 0 <= offset <= 50000
+          or filter_value not in filters or not isinstance(query, str) or len(query) > 120
+          or (collection == "auth-apps" and query)):
+        raise OperationError("INVALID_REGISTRY_INVENTORY", "Invalid registry inventory filters")
+      params = {filter_key: filter_value, "limit": limit, "offset": offset}
+      if query:
+        params["q"] = query
+      request = urllib.request.Request(
+        f"{REGISTRY_ORIGIN}{path}?{urllib.parse.urlencode(params)}",
+        headers={"Accept": "application/json"},
+      )
+      try:
+        with urllib.request.build_opener(NoRegistryRedirect()).open(request, timeout=10) as response:
+          raw = response.read(REGISTRY_RESPONSE_LIMIT + 1)
+        if len(raw) > REGISTRY_RESPONSE_LIMIT:
+          raise ValueError("response size limit")
+        body = json.loads(raw)
+      except urllib.error.HTTPError as error:
+        raise OperationError(
+          "REGISTRY_UNAVAILABLE", "The registry is unavailable",
+          retryable=error.code >= 500 or error.code == 429,
+        ) from None
+      except (urllib.error.URLError, TimeoutError):
+        raise OperationError("REGISTRY_UNAVAILABLE", "The registry is unavailable", retryable=True) from None
+      except ValueError:
+        raise OperationError("INVALID_REGISTRY_RESPONSE", "The registry returned an invalid response") from None
+      items = body.get("items") if isinstance(body, dict) else None
+      total = body.get("total") if isinstance(body, dict) else None
+      if (not isinstance(items, list) or len(items) > limit
+          or type(total) is not int or total < 0
+          or any(not isinstance(row, dict) for row in items)):
+        raise OperationError("INVALID_REGISTRY_RESPONSE", "The registry returned an invalid page")
+      return {
+        "items": [
+          {key: row[key] for key in fields if type(row.get(key)) in (str, bool)}
+          for row in items
+        ],
+        "total": total,
+        "has_more": offset + limit <= 50000 and offset + len(items) < total and len(items) == limit,
+      }
+
     def dispatch(operation, payload, request_id, tokens):
+      if operation == "platform.registry.inventory.read":
+        return read_registry_inventory(payload)
       if operation in ("platform.app.deploy", "platform.app.destroy"):
         app_id = str(payload.get("app_id") or "").strip()
         if not app_id:

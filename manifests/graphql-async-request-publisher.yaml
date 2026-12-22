@@ -776,6 +776,10 @@ data:
           not protected_route or protected_route.get("identity") != "verified_account_email"
       ):
         raise RequestError(403, "operation is unavailable to the account notification devices role")
+      registry_read = (
+        handler_name.lower() == "platform-operation-worker"
+        and operation_name.lower() == "platform.registry.inventory.read"
+      )
       store_release = (
         handler_name.lower() == "platform-operation-worker"
         and operation_name.lower() == "platform.app.android-release"
@@ -800,6 +804,21 @@ data:
         metadata = {
           "operation_type": "internal.platform.app-android-release",
           "operation_version": "1.0.0",
+          "max_attempts": 1,
+        }
+      elif registry_read:
+        if active_role != "user":
+          raise RequestError(403, "Registry inventory requires a signed-in account")
+        required_role = "mfe-registry-access"
+        ensure_required_role_granted(session_vars, required_role)
+        handler_name = "platform-operation-worker"
+        operation_name = "platform.registry.inventory.read"
+        authorize_async_route(session_vars, handler_name, operation_name, required_role=required_role)
+        expires_at = min(expires_at, submitted_at + timedelta(seconds=60))
+        metadata = {
+          "operation_type": "internal.platform.registry.inventory.read",
+          "operation_version": "1.0.0",
+          "result_retention_seconds": 900,
           "max_attempts": 1,
         }
       elif protected_route:
@@ -833,8 +852,11 @@ data:
       not_before = parse_timestamp(input_data.get("not_before"))
       if input_data.get("not_before") is not None and not_before is None:
         raise RequestError(400, "not_before must be an ISO timestamp")
-      if store_release and not_before is not None:
-        raise RequestError(400, "Android store releases cannot be scheduled")
+      if not_before is not None:
+        if store_release:
+          raise RequestError(400, "Android store releases cannot be scheduled")
+        if registry_read:
+          raise RequestError(400, "Registry inventory reads cannot be scheduled")
       if not_before is not None and not_before >= expires_at:
         raise RequestError(400, "not_before must be earlier than expires_at")
       max_attempts = metadata.get("max_attempts", input_data.get("max_attempts", 1))

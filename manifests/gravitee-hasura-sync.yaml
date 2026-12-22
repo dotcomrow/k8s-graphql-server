@@ -1128,6 +1128,11 @@ data:
         "operations": ["platform.registry.auth-app.update", "platform.registry.mfe.promote"],
         "all_memberships": ["suncoast-internal-registry-preview-operators"],
     }
+    PROTECTED_ROUTES["internal-registry-production-promote"] = {
+        "issuer_scope": "internal",
+        "operation": "platform.registry.mfe.promote-production",
+        "required_keycloak_role": "mfe-registry-access",
+    }
 
 
     def protected_route_supports_operation(route, operation):
@@ -1148,6 +1153,10 @@ data:
             or not isinstance(principal, str) or not principal or principal != claims.get("suncoast_identity_id")
         ):
             return False
+        registry_role = route.get("required_keycloak_role")
+        if registry_role:
+            role_claims = {**claims, "roles": claims.get("suncoast_roles")}
+            return registry_role in extract_jwt_roles(role_claims)
         suncoast = claims.get("suncoast")
         role_sources = [claims.get("suncoast_roles"), claims.get("suncoastRoles")]
         if isinstance(suncoast, dict):
@@ -1495,6 +1504,11 @@ data:
                             result["registry_preview_write_allowed"] = protected_operation_is_authorized(
                                 claims, payload.get("client_id"), "internal-registry-preview-write",
                                 "platform.registry.auth-app.update",
+                            )
+                        if result["allowed"] and payload.get("operation") == "platform.registry.detail.read":
+                            result["registry_production_promotion_allowed"] = protected_operation_is_authorized(
+                                claims, payload.get("client_id"), "internal-registry-production-promote",
+                                "platform.registry.mfe.promote-production",
                             )
                         if result["allowed"] and route.get("forward_verified_email") is True:
                             email = claims.get("email")

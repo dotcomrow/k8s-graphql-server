@@ -781,7 +781,9 @@ data:
         "platform.registry.inventory.read", "platform.registry.detail.read",
         "platform.registry.preview.inventory.read", "platform.registry.preview.detail.read",
       )
-      registry_write = registry_operation in ("platform.registry.auth-app.update", "platform.registry.mfe.promote")
+      registry_production_promotion = registry_operation == "platform.registry.mfe.promote-production"
+      registry_preview_write = registry_operation in ("platform.registry.auth-app.update", "platform.registry.mfe.promote")
+      registry_write = registry_preview_write or registry_production_promotion
       store_release = (
         handler_name.lower() == "platform-operation-worker"
         and operation_name.lower() == "platform.app.android-release"
@@ -813,7 +815,14 @@ data:
           raise RequestError(403, "Registry operations require a signed-in Internal account")
         if registry_write:
           if not isinstance(payload, dict):
-            raise RequestError(400, "Invalid Preview registry write request")
+            raise RequestError(400, "Invalid registry write request")
+          if registry_production_promotion and (
+              set(payload) != {"module_key", "module_version", "source_channel", "target_channel"}
+              or payload.get("source_channel") != "preview" or payload.get("target_channel") != "prod"
+              or any(not isinstance(payload[key], str) or not payload[key] or len(payload[key]) > 128
+                     for key in ("module_key", "module_version"))
+          ):
+            raise RequestError(400, "Production promotion requires a saved Preview release")
           if registry_operation == "platform.registry.mfe.promote" and (
               payload.get("source_channel") != "prod" or payload.get("target_channel") != "preview"
           ):
@@ -826,7 +835,8 @@ data:
             raise RequestError(400, "Registry writes require a canonical UUID request ID") from None
         decision = protected_identity_decision(
           request_headers, client_id,
-          "internal-registry-preview-write" if registry_write else "internal-registry-read",
+          ("internal-registry-production-promote" if registry_production_promotion else
+           "internal-registry-preview-write" if registry_preview_write else "internal-registry-read"),
           registry_operation,
         )
         handler_name = "platform-operation-worker"
@@ -838,8 +848,10 @@ data:
           "result_retention_seconds": 900,
           "max_attempts": 1,
         }
-        if registry_write or decision.get("registry_preview_write_allowed") is True:
+        if registry_preview_write or decision.get("registry_preview_write_allowed") is True:
           metadata["registry_preview_write_allowed"] = True
+        if registry_production_promotion or decision.get("registry_production_promotion_allowed") is True:
+          metadata["registry_production_promotion_allowed"] = True
       elif protected_route:
         if not integration and active_role not in protected_route["active_roles"]:
           raise RequestError(403, "active role is not authorized for this protected operation")

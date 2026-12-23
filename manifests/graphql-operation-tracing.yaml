@@ -1,0 +1,114 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: graphql-operation-tracing
+  namespace: graphql
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+data:
+  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://otel-collector.observability.svc.cluster.local:4318/v1/traces
+  requirements.txt: |
+    opentelemetry-exporter-otlp-proto-http==1.46.1
+  operation_tracing.py: |
+    """Trace the existing Echo success probe through the durable operation path."""
+    import os
+    import uuid
+    from contextlib import contextmanager
+
+    from opentelemetry import trace
+    from opentelemetry.context import Context
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+    from opentelemetry.sdk.resources import Resource
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import BatchSpanProcessor
+    from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+
+    SESSION_ATTRIBUTE = "suncoast.rum_session_id"
+    TRACE_HEADER = "traceparent"
+    SESSION_HEADER = "suncoast.rum_session_id"
+    PROPAGATOR = TraceContextTextMapPropagator()
+    ENDPOINT = os.environ.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "")
+    TRACER = None
+    if ENDPOINT:
+      provider = TracerProvider(resource=Resource.create())
+      provider.add_span_processor(BatchSpanProcessor(
+        OTLPSpanExporter(endpoint=ENDPOINT, timeout=3),
+        max_queue_size=256,
+        max_export_batch_size=64,
+        schedule_delay_millis=1000,
+      ))
+      TRACER = provider.get_tracer("suncoast.graphql.async")
+
+    def session_id(value):
+      if not isinstance(value, str) or len(value) != 36:
+        return None
+      try:
+        parsed = uuid.UUID(value)
+      except ValueError:
+        return None
+      return value if parsed.int and str(parsed) == value else None
+
+    def echo_session(envelope):
+      route = envelope.get("route")
+      if not isinstance(route, dict):
+        return None
+      if str(route.get("handler", "")).strip().lower() != "platform-test-worker":
+        return None
+      if str(route.get("operation", "")).strip().lower() != "echo":
+        return None
+      trace_fields = envelope.get("trace")
+      return session_id(trace_fields.get("rum_session_id")) if isinstance(trace_fields, dict) else None
+
+    def outbox_parent(envelope):
+      trace_fields = envelope.get("trace")
+      parent = trace_fields.get("operation_traceparent") if isinstance(trace_fields, dict) else None
+      return parent if isinstance(parent, str) and len(parent) == 55 else None
+
+    @contextmanager
+    def span(name, kind, rum_session, parent=None):
+      if not TRACER or not rum_session:
+        yield None
+        return
+      context = Context()
+      if parent:
+        context = PROPAGATOR.extract({TRACE_HEADER: parent}, context=context)
+        remote = trace.get_current_span(context).get_span_context()
+        if not remote.is_valid or not remote.trace_flags.sampled:
+          yield None
+          return
+      with TRACER.start_as_current_span(
+        name, context=context, kind=kind, attributes={SESSION_ATTRIBUTE: rum_session},
+        record_exception=False, set_status_on_exception=False,
+      ) as current:
+        try:
+          yield current
+        except Exception:
+          current.set_status(trace.StatusCode.ERROR)
+          raise
+
+    def traceparent(current):
+      if current is None:
+        return None
+      carrier = {}
+      PROPAGATOR.inject(carrier, context=trace.set_span_in_context(current, Context()))
+      return carrier.get(TRACE_HEADER)
+
+    def kafka_headers(current, rum_session):
+      parent = traceparent(current)
+      if not parent:
+        return []
+      return [(TRACE_HEADER, parent.encode("ascii")), (SESSION_HEADER, rum_session.encode("ascii"))]
+
+    def kafka_context(record):
+      fields = {}
+      for name, value in record.headers or ():
+        if name not in (TRACE_HEADER, SESSION_HEADER):
+          continue
+        if name in fields or not isinstance(value, bytes) or len(value) > 55:
+          return None, None
+        try:
+          fields[name] = value.decode("ascii")
+        except UnicodeError:
+          return None, None
+      parent = fields.get(TRACE_HEADER)
+      return (session_id(fields.get(SESSION_HEADER)), parent) if parent else (None, None)

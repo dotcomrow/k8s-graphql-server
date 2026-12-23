@@ -180,9 +180,12 @@ data:
       reply_topic = str(options.get("reply_topic") or RESPONSE_TOPIC).strip() or RESPONSE_TOPIC
 
       rum_session_id, parent = tracing.kafka_context(record)
-      if not parent or rum_session_id != tracing.echo_session(envelope):
-        rum_session_id = None
-      with tracing.span("Kafka process echo", SpanKind.CONSUMER, rum_session_id, parent) as span:
+      trace_fields = envelope.get("trace")
+      expected_session = tracing.session_id(trace_fields.get("rum_session_id")) if isinstance(trace_fields, dict) else None
+      if not parent or rum_session_id != expected_session:
+        rum_session_id, parent = None, None
+      span_name = "Kafka process echo" if operation == "echo" else "Kafka process test operation"
+      with tracing.span(span_name, SpanKind.CONSUMER, rum_session_id, parent) as span:
         if cancellation_probe.requested(request_id):
           publish_cancelled(producer, request_id, client_id, metadata, reply_topic)
           return

@@ -10,7 +10,7 @@ data:
   requirements.txt: |
     opentelemetry-exporter-otlp-proto-http==1.46.1
   operation_tracing.py: |
-    """Trace the existing Echo success probe through the durable operation path."""
+    """Propagate operation tracing through the GraphQL and Kafka request path."""
     import os
     import uuid
     from contextlib import contextmanager
@@ -66,7 +66,7 @@ data:
 
     @contextmanager
     def span(name, kind, rum_session, parent=None):
-      if not TRACER or not rum_session:
+      if not TRACER or not (rum_session or parent):
         yield None
         return
       context = Context()
@@ -77,7 +77,8 @@ data:
           yield None
           return
       with TRACER.start_as_current_span(
-        name, context=context, kind=kind, attributes={SESSION_ATTRIBUTE: rum_session},
+        name, context=context, kind=kind,
+        attributes={SESSION_ATTRIBUTE: rum_session} if rum_session else {},
         record_exception=False, set_status_on_exception=False,
       ) as current:
         try:
@@ -97,7 +98,10 @@ data:
       parent = traceparent(current)
       if not parent:
         return []
-      return [(TRACE_HEADER, parent.encode("ascii")), (SESSION_HEADER, rum_session.encode("ascii"))]
+      headers = [(TRACE_HEADER, parent.encode("ascii"))]
+      if rum_session:
+        headers.append((SESSION_HEADER, rum_session.encode("ascii")))
+      return headers
 
     def kafka_context(record):
       fields = {}

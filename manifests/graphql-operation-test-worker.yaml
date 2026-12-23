@@ -306,7 +306,9 @@ spec:
       labels:
         app: graphql-operation-test-worker
       annotations:
-        linkerd.io/inject: "disabled"
+        # Use mesh identity for OTLP HTTP. Keep all other outbound ports on their existing path.
+        linkerd.io/inject: "enabled"
+        config.linkerd.io/skip-outbound-ports: "1-4317,4319-65535"
         reloader.stakater.com/auto: "true"
         vault.hashicorp.com/agent-inject: "true"
         vault.hashicorp.com/role: "graphql-operation-test-worker"

@@ -1376,7 +1376,10 @@ spec:
       labels:
         app: graphql-async-request-publisher
       annotations:
-        linkerd.io/inject: "disabled"
+        # Use mesh identity for OTLP HTTP. Keep all other outbound ports on their existing path.
+        linkerd.io/inject: "enabled"
+        config.linkerd.io/skip-outbound-ports: "1-4317,4319-65535"
+        config.linkerd.io/skip-inbound-ports: "8080"
         reloader.stakater.com/auto: "true"
         platform.suncoast.systems/result-actions-route-revision: "v4"
         platform.suncoast.systems/account-device-routing-revision: "v1"

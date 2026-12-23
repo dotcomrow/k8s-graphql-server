@@ -491,6 +491,43 @@ data:
       return {}
 
 
+    def rum_session_from_baggage(value):
+      if not isinstance(value, str) or len(value) > 8192:
+        return None
+      session_id = None
+      for item in value.split(","):
+        key, sep, candidate = item.split(";", 1)[0].partition("=")
+        if key.strip() != "suncoast.rum_session_id":
+          continue
+        candidate = candidate.strip()
+        if session_id is not None or not sep or not re.fullmatch(
+          r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+          candidate,
+          re.IGNORECASE,
+        ):
+          return None
+        session_id = candidate.lower()
+      return session_id
+
+
+    def request_trace_context(session_vars, request_headers):
+      trace = {}
+      traceparent = request_headers.get("traceparent")
+      if traceparent:
+        trace["traceparent"] = traceparent
+      tracestate = request_headers.get("tracestate")
+      if tracestate:
+        trace["tracestate"] = tracestate
+      if request_headers.get("x-request-id"):
+        trace["request_id"] = str(request_headers["x-request-id"])
+      rum_session_id = rum_session_from_baggage(
+        session_vars.get("x-hasura-baggage") or request_headers.get("baggage")
+      )
+      if rum_session_id:
+        trace["rum_session_id"] = rum_session_id
+      return trace
+
+
     def parse_allowed_roles(value):
       if isinstance(value, list):
         return [str(item).strip().lower() for item in value if str(item).strip()]
@@ -917,15 +954,7 @@ data:
       elif any(reply_topic == route["response_topic"] for route in PROTECTED_ROUTES.values()):
         raise RequestError(403, "protected response topics can only be selected by their configured routes")
 
-      trace = {}
-      traceparent = request_headers.get("traceparent")
-      if traceparent:
-        trace["traceparent"] = traceparent
-      tracestate = request_headers.get("tracestate")
-      if tracestate:
-        trace["tracestate"] = tracestate
-      if request_headers.get("x-request-id"):
-        trace["request_id"] = str(request_headers["x-request-id"])
+      trace = request_trace_context(session_vars, request_headers)
 
       message = {
         "spec_version": "async.request.v1",
@@ -1255,6 +1284,16 @@ data:
               },
             )
             return
+
+          rum_session_id = message.get("trace", {}).get("rum_session_id")
+          if rum_session_id:
+            event = {
+              "event": "graphql_async_request_accepted",
+              "rum_session_id": rum_session_id,
+            }
+            if re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", request_id):
+              event["request_id"] = request_id
+            print(json.dumps(event), flush=True)
 
           self.send_json(
             200,

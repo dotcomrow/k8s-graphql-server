@@ -21,8 +21,11 @@ data:
     from datetime import datetime, timezone
 
     import psycopg
+    from opentelemetry.trace import SpanKind
     from kafka import KafkaConsumer, KafkaProducer
     from kafka.structs import OffsetAndMetadata, TopicPartition
+
+    import operation_tracing as tracing
 
     REQUEST_TOPIC = os.environ.get("REQUEST_TOPIC", "graphql.async.requests.v1").strip()
     RESPONSE_TOPIC = os.environ.get("RESPONSE_TOPIC", "graphql.async.responses.v1").strip()
@@ -77,7 +80,7 @@ data:
         "sasl_plain_password": password,
       }
 
-    def publish(producer, request_id, client_id, status, metadata, reply_topic, **extra):
+    def publish(producer, request_id, client_id, status, metadata, reply_topic, trace_headers=None, **extra):
       message = {
         "spec_version": "async.response.v1",
         "request_id": request_id,
@@ -92,6 +95,7 @@ data:
         reply_topic,
         key=request_id.encode("utf-8"),
         value=json.dumps(message, separators=(",", ":"), ensure_ascii=False).encode("utf-8"),
+        headers=trace_headers or [],
       ).get(timeout=20)
 
     def commit(consumer, record):
@@ -175,47 +179,52 @@ data:
       metadata = envelope.get("metadata") if isinstance(envelope.get("metadata"), dict) else {}
       reply_topic = str(options.get("reply_topic") or RESPONSE_TOPIC).strip() or RESPONSE_TOPIC
 
-      if cancellation_probe.requested(request_id):
-        publish_cancelled(producer, request_id, client_id, metadata, reply_topic)
-        return
+      rum_session_id, parent = tracing.kafka_context(record)
+      if not parent or rum_session_id != tracing.echo_session(envelope):
+        rum_session_id = None
+      with tracing.span("Kafka process echo", SpanKind.CONSUMER, rum_session_id, parent) as span:
+        if cancellation_probe.requested(request_id):
+          publish_cancelled(producer, request_id, client_id, metadata, reply_topic)
+          return
 
-      publish(
-        producer,
-        request_id,
-        client_id,
-        "running",
-        metadata,
-        reply_topic,
-        progress={"sequence": 1, "percent": 5, "message": "Operation accepted by test worker", "updated_at": iso_now()},
-      )
+        publish(
+          producer,
+          request_id,
+          client_id,
+          "running",
+          metadata,
+          reply_topic,
+          progress={"sequence": 1, "percent": 5, "message": "Operation accepted by test worker", "updated_at": iso_now()},
+        )
 
-      if operation == "echo":
-        result = {"echo": payload, "handled_at": iso_now(), "worker": WORKER_ID}
-      elif operation == "delay":
-        delay_seconds = max(0.0, min(float(payload.get("delay_seconds", 1)), 30.0))
-        deadline = time.monotonic() + delay_seconds
-        while RUNNING and time.monotonic() < deadline:
-          heartbeat()
-          time.sleep(min(CANCEL_POLL_SECONDS, max(0.0, deadline - time.monotonic())))
-          if cancellation_probe.requested(request_id):
-            publish_cancelled(producer, request_id, client_id, metadata, reply_topic)
-            return
-        result = {"delay_seconds": delay_seconds, "payload": payload.get("value"), "handled_at": iso_now()}
-      elif operation == "fail":
-        raise RuntimeError(str(payload.get("message") or "requested test failure"))
-      else:
-        raise ValueError(f"unsupported operation: {operation}")
+        if operation == "echo":
+          result = {"echo": payload, "handled_at": iso_now(), "worker": WORKER_ID}
+        elif operation == "delay":
+          delay_seconds = max(0.0, min(float(payload.get("delay_seconds", 1)), 30.0))
+          deadline = time.monotonic() + delay_seconds
+          while RUNNING and time.monotonic() < deadline:
+            heartbeat()
+            time.sleep(min(CANCEL_POLL_SECONDS, max(0.0, deadline - time.monotonic())))
+            if cancellation_probe.requested(request_id):
+              publish_cancelled(producer, request_id, client_id, metadata, reply_topic)
+              return
+          result = {"delay_seconds": delay_seconds, "payload": payload.get("value"), "handled_at": iso_now()}
+        elif operation == "fail":
+          raise RuntimeError(str(payload.get("message") or "requested test failure"))
+        else:
+          raise ValueError(f"unsupported operation: {operation}")
 
-      publish(
-        producer,
-        request_id,
-        client_id,
-        "succeeded",
-        metadata,
-        reply_topic,
-        progress={"sequence": 2, "percent": 100, "message": "Operation completed", "updated_at": iso_now()},
-        response_payload=result,
-      )
+        publish(
+          producer,
+          request_id,
+          client_id,
+          "succeeded",
+          metadata,
+          reply_topic,
+          progress={"sequence": 2, "percent": 100, "message": "Operation completed", "updated_at": iso_now()},
+          response_payload=result,
+          trace_headers=tracing.kafka_headers(span, rum_session_id),
+        )
 
     def main():
       signal.signal(signal.SIGTERM, signal_handler)
@@ -323,6 +332,15 @@ spec:
           image: python:3.12-slim
           imagePullPolicy: IfNotPresent
           env:
+            - name: OTEL_SERVICE_NAME
+              value: graphql-operation-test-worker
+            - name: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
+              valueFrom:
+                configMapKeyRef:
+                  name: graphql-operation-tracing
+                  key: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
+            - name: PYTHONPATH
+              value: /opt/telemetry
             - name: PYTHONUNBUFFERED
               value: "1"
             - name: KAFKA_BOOTSTRAP_SERVERS
@@ -348,6 +366,7 @@ spec:
             - |
               set -euo pipefail
               pip install --no-cache-dir --disable-pip-version-check \
+                -r /opt/telemetry/requirements.txt \
                 "kafka-python>=2.0.2,<3.0.0" \
                 "psycopg[binary]>=3.1.0,<4.0.0"
               exec python /opt/config/worker.py
@@ -362,10 +381,21 @@ spec:
             initialDelaySeconds: 30
             periodSeconds: 20
           volumeMounts:
+            - name: operation-tracing
+              mountPath: /opt/telemetry
+              readOnly: true
             - name: worker-config
               mountPath: /opt/config
               readOnly: true
       volumes:
+        - name: operation-tracing
+          configMap:
+            name: graphql-operation-tracing
+            items:
+              - key: operation_tracing.py
+                path: operation_tracing.py
+              - key: requirements.txt
+                path: requirements.txt
         - name: worker-config
           configMap:
             name: graphql-operation-test-worker

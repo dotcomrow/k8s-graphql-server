@@ -21,8 +21,11 @@ data:
     from datetime import datetime, timezone
 
     import psycopg
+    from opentelemetry.trace import SpanKind
     from kafka import KafkaConsumer, KafkaProducer
     from kafka.structs import OffsetAndMetadata, TopicPartition
+
+    import operation_tracing as tracing
 
     KAFKA_BOOTSTRAP_SERVERS = [
       item.strip()
@@ -538,15 +541,19 @@ data:
             for message in messages:
               try:
                 record = parse_message(message)
-                action = upsert_response(connection, record, message)
-                if action == "missing_client_id":
-                  raise PermanentMessageError(
-                    "missing_client_id_for_new_request",
-                    {"request_id": record["request_id"]},
-                  )
+                rum_session_id, parent = tracing.kafka_context(message)
+                if record["status"] != "succeeded" or record["metadata"].get("handler") != "platform-test-worker":
+                  rum_session_id = None
+                with tracing.span("GraphQL persist echo response", SpanKind.CONSUMER, rum_session_id, parent):
+                  action = upsert_response(connection, record, message)
+                  if action == "missing_client_id":
+                    raise PermanentMessageError(
+                      "missing_client_id_for_new_request",
+                      {"request_id": record["request_id"]},
+                    )
 
-                connection.commit()
-                commit_message(consumer, message)
+                  connection.commit()
+                  commit_message(consumer, message)
                 processed += 1
                 if processed % LOG_EVERY_MESSAGES == 0:
                   log(f"Processed {processed} messages from {KAFKA_RESPONSE_TOPIC}")
@@ -643,6 +650,15 @@ spec:
                 configMapKeyRef:
                   name: graphql-protected-operation-routes
                   key: routes.json
+            - name: OTEL_SERVICE_NAME
+              value: graphql-async-response-writer
+            - name: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
+              valueFrom:
+                configMapKeyRef:
+                  name: graphql-operation-tracing
+                  key: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
+            - name: PYTHONPATH
+              value: /opt/telemetry
             - name: PYTHONUNBUFFERED
               value: "1"
             - name: KAFKA_BOOTSTRAP_SERVERS
@@ -674,14 +690,26 @@ spec:
             - |
               set -euo pipefail
               pip install --no-cache-dir --disable-pip-version-check \
+                -r /opt/telemetry/requirements.txt \
                 "kafka-python>=2.0.2,<3.0.0" \
                 "psycopg[binary]>=3.1.0,<4.0.0"
               exec python /opt/config/writer.py
           volumeMounts:
+            - name: operation-tracing
+              mountPath: /opt/telemetry
+              readOnly: true
             - name: writer-config
               mountPath: /opt/config
               readOnly: true
       volumes:
+        - name: operation-tracing
+          configMap:
+            name: graphql-operation-tracing
+            items:
+              - key: operation_tracing.py
+                path: operation_tracing.py
+              - key: requirements.txt
+                path: requirements.txt
         - name: writer-config
           configMap:
             name: graphql-async-response-writer

@@ -15,7 +15,10 @@ data:
     from datetime import datetime, timezone
 
     import psycopg
+    from opentelemetry.trace import SpanKind
     from kafka import KafkaProducer
+
+    import operation_tracing as tracing
 
     KAFKA_BOOTSTRAP_SERVERS = [
       item.strip()
@@ -184,19 +187,23 @@ data:
               cur.execute(DISCARD_OUTBOX_SQL, (outbox_id,))
               conn.commit()
               continue
-          value = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-          record = producer.send(
-            str(topic),
-            key=str(message_key).encode("utf-8"),
-            value=value,
-          ).get(timeout=30)
-          with conn.cursor() as cur:
-            cur.execute(MARK_PUBLISHED_SQL, (record.partition, record.offset, outbox_id))
-            cur.execute(
-              MARK_OPERATION_PUBLISHED_SQL,
-              (str(topic), record.partition, record.offset, RELAY_ID, request_id),
-            )
-          conn.commit()
+          parent = tracing.outbox_parent(payload)
+          rum_session_id = tracing.echo_session(payload) if parent else None
+          with tracing.span("Kafka publish echo request", SpanKind.PRODUCER, rum_session_id, parent) as span:
+            value = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            record = producer.send(
+              str(topic),
+              key=str(message_key).encode("utf-8"),
+              value=value,
+              headers=tracing.kafka_headers(span, rum_session_id),
+            ).get(timeout=30)
+            with conn.cursor() as cur:
+              cur.execute(MARK_PUBLISHED_SQL, (record.partition, record.offset, outbox_id))
+              cur.execute(
+                MARK_OPERATION_PUBLISHED_SQL,
+                (str(topic), record.partition, record.offset, RELAY_ID, request_id),
+              )
+            conn.commit()
           published += 1
         except Exception as exc:
           conn.rollback()
@@ -282,6 +289,15 @@ spec:
           image: python:3.12-slim
           imagePullPolicy: IfNotPresent
           env:
+            - name: OTEL_SERVICE_NAME
+              value: graphql-operation-outbox-relay
+            - name: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
+              valueFrom:
+                configMapKeyRef:
+                  name: graphql-operation-tracing
+                  key: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
+            - name: PYTHONPATH
+              value: /opt/telemetry
             - name: PYTHONUNBUFFERED
               value: "1"
             - name: KAFKA_BOOTSTRAP_SERVERS
@@ -303,6 +319,7 @@ spec:
             - |
               set -euo pipefail
               pip install --no-cache-dir --disable-pip-version-check \
+                -r /opt/telemetry/requirements.txt \
                 "kafka-python>=2.0.2,<3.0.0" \
                 "psycopg[binary]>=3.1.0,<4.0.0"
               exec python /opt/config/relay.py
@@ -317,10 +334,21 @@ spec:
             initialDelaySeconds: 30
             periodSeconds: 20
           volumeMounts:
+            - name: operation-tracing
+              mountPath: /opt/telemetry
+              readOnly: true
             - name: relay-config
               mountPath: /opt/config
               readOnly: true
       volumes:
+        - name: operation-tracing
+          configMap:
+            name: graphql-operation-tracing
+            items:
+              - key: operation_tracing.py
+                path: operation_tracing.py
+              - key: requirements.txt
+                path: requirements.txt
         - name: relay-config
           configMap:
             name: graphql-operation-outbox-relay

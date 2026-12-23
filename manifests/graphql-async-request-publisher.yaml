@@ -241,6 +241,10 @@ data:
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     import psycopg
+    from opentelemetry.trace import SpanKind
+
+    import operation_tracing as tracing
+
     from jsonschema import Draft202012Validator
 
     import integration_credentials as integrations
@@ -1254,21 +1258,26 @@ data:
             request_headers=request_headers,
           )
           request_id = str(message["request_id"])
-          if message_size_bytes(message) > MAX_MESSAGE_BYTES:
-            raise RequestError(400, f"message exceeds MAX_MESSAGE_BYTES={MAX_MESSAGE_BYTES}")
           db_url = get_db_url()
 
-          upsert_result = write_pending_record(
-            db_url=db_url,
-            request_id=request_id,
-            client_id=str(message["client_id"]),
-            message=message,
-            expires_at=expires_at,
-            not_before=not_before,
-            max_attempts=max_attempts,
-            integration_authorization=(request_headers.get("authorization") or "") if role == integrations.ACCESS_ROLE else None,
-            operation_authorization=operation_authorization,
-          )
+          rum_session_id = tracing.echo_session(message) if role == "user" else None
+          with tracing.span("GraphQL accept async echo", SpanKind.SERVER, rum_session_id) as span:
+            operation_traceparent = tracing.traceparent(span)
+            if operation_traceparent:
+              message["trace"]["operation_traceparent"] = operation_traceparent
+            if message_size_bytes(message) > MAX_MESSAGE_BYTES:
+              raise RequestError(400, f"message exceeds MAX_MESSAGE_BYTES={MAX_MESSAGE_BYTES}")
+            upsert_result = write_pending_record(
+              db_url=db_url,
+              request_id=request_id,
+              client_id=str(message["client_id"]),
+              message=message,
+              expires_at=expires_at,
+              not_before=not_before,
+              max_attempts=max_attempts,
+              integration_authorization=(request_headers.get("authorization") or "") if role == integrations.ACCESS_ROLE else None,
+              operation_authorization=operation_authorization,
+            )
           if not upsert_result["inserted"]:
             if upsert_result["client_id"] != str(message["client_id"]):
               raise RequestError(409, "request_id already exists for a different client_id")
@@ -1302,6 +1311,10 @@ data:
               "status": "accepted",
               "kafka_topic": KAFKA_REQUEST_TOPIC,
               "delivery": "transactional-outbox",
+              **({
+                "trace_id": operation_traceparent.split("-")[1],
+                "rum_session_id": rum_session_id,
+              } if operation_traceparent else {}),
               "client_id": str(message["client_id"]),
               "submitted_at": to_iso(submitted_at),
               "expires_at": to_iso(expires_at),
@@ -1389,6 +1402,15 @@ spec:
                 configMapKeyRef:
                   name: graphql-protected-operation-routes
                   key: routes.json
+            - name: OTEL_SERVICE_NAME
+              value: graphql-async-request-publisher
+            - name: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
+              valueFrom:
+                configMapKeyRef:
+                  name: graphql-operation-tracing
+                  key: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
+            - name: PYTHONPATH
+              value: /opt/telemetry
             - name: PYTHONUNBUFFERED
               value: "1"
             - name: KAFKA_REQUEST_TOPIC
@@ -1418,6 +1440,7 @@ spec:
             - |
               set -euo pipefail
               pip install --no-cache-dir --disable-pip-version-check \
+                -r /opt/telemetry/requirements.txt \
                 "psycopg[binary]>=3.1.0,<4.0.0" "jsonschema>=4.22.0,<5.0.0"
               exec python /opt/config/publisher.py
           readinessProbe:
@@ -1435,10 +1458,21 @@ spec:
             periodSeconds: 20
             timeoutSeconds: 3
           volumeMounts:
+            - name: operation-tracing
+              mountPath: /opt/telemetry
+              readOnly: true
             - name: publisher-config
               mountPath: /opt/config
               readOnly: true
       volumes:
+        - name: operation-tracing
+          configMap:
+            name: graphql-operation-tracing
+            items:
+              - key: operation_tracing.py
+                path: operation_tracing.py
+              - key: requirements.txt
+                path: requirements.txt
         - name: publisher-config
           configMap:
             name: graphql-async-request-publisher

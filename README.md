@@ -254,8 +254,29 @@ Published Kafka request envelope (`graphql.async.requests.v1`):
 When the shared shell supplies a RUM session ID, the publisher carries the
 validated UUID as `trace.rum_session_id` and logs it with the accepted request
 ID. Use the same value as OpenObserve's RUM session ID to correlate the request.
-The optional tag represents telemetry only. RUM trace waterfalls require
-exported spans with a matching per-operation trace ID.
+The optional tag represents telemetry only.
+
+#### Trace the Echo success probe in OpenObserve
+
+Use **PWA Operations → Echo success** in Internal while browser RUM is active.
+For that probe, the publisher creates a new trace when it accepts the signed-in
+user's request. The outbox relay, test worker, and response writer continue it
+through their existing Kafka messages. All four services use the shared OTLP
+collector. The trace records the RUM session UUID and span timing without
+including operation inputs, results, credentials, or account identifiers.
+
+The accepted probe receipt supplies `trace_id` and `rum_session_id` to the
+shared shell. Shells that support this receipt add a resource event to the
+same RUM session. In OpenObserve, open **Experience → Sessions**, select the
+session, and open **Traces**. You can also search **Traces** directly by the
+receipt's trace ID. The four expected spans are `GraphQL accept async echo`,
+`Kafka publish echo request`, `Kafka process echo`, and
+`GraphQL persist echo response`.
+
+The trace exporter uses a bounded background queue. To turn off trace export,
+set `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` to an empty value in
+`manifests/graphql-operation-tracing.yaml` and reconcile the GraphQL application.
+RUM session tags continue to be carried independently.
 
 GraphQL mutation example:
 

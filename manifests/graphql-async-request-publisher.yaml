@@ -1260,11 +1260,16 @@ data:
           request_id = str(message["request_id"])
           db_url = get_db_url()
 
-          rum_session_id = tracing.echo_session(message) if role == "user" else None
-          with tracing.span("GraphQL accept async echo", SpanKind.SERVER, rum_session_id) as span:
+          trace_fields = message.get("trace", {})
+          supplied_parent = input_data.get("_suncoast_operation_traceparent") or trace_fields.get("traceparent")
+          parent = supplied_parent if isinstance(supplied_parent, str) and len(supplied_parent) == 55 else None
+          echo_session = tracing.echo_session(message) if role == "user" else None
+          rum_session_id = tracing.session_id(trace_fields.get("rum_session_id")) if parent else echo_session
+          span_name = "GraphQL accept async echo" if echo_session else "GraphQL accept async request"
+          with tracing.span(span_name, SpanKind.SERVER, rum_session_id, parent) as span:
             operation_traceparent = tracing.traceparent(span)
             if operation_traceparent:
-              message["trace"]["operation_traceparent"] = operation_traceparent
+              message.setdefault("trace", {})["operation_traceparent"] = operation_traceparent
             if message_size_bytes(message) > MAX_MESSAGE_BYTES:
               raise RequestError(400, f"message exceeds MAX_MESSAGE_BYTES={MAX_MESSAGE_BYTES}")
             upsert_result = write_pending_record(

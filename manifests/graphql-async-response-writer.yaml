@@ -542,9 +542,9 @@ data:
               try:
                 record = parse_message(message)
                 rum_session_id, parent = tracing.kafka_context(message)
-                if record["status"] != "succeeded" or record["metadata"].get("handler") != "platform-test-worker":
-                  rum_session_id = None
-                with tracing.span("GraphQL persist echo response", SpanKind.CONSUMER, rum_session_id, parent):
+                handler = record["metadata"].get("handler")
+                name = "GraphQL persist echo response" if handler == "platform-test-worker" else "GraphQL persist operation response"
+                with tracing.span(name, SpanKind.CONSUMER, rum_session_id, parent):
                   action = upsert_response(connection, record, message)
                   if action == "missing_client_id":
                     raise PermanentMessageError(

@@ -1,0 +1,402 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: graphql-trace-gateway
+  namespace: graphql
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+data:
+  ingress.py: |
+    """Forward GraphQL unchanged while recording per-operation ingress timing."""
+    import asyncio
+    import json
+    import os
+    import re
+    from contextlib import AsyncExitStack, suppress
+
+    from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, WSCloseCode, WSMsgType, web
+    from graphql import GraphQLError, get_operation_ast, parse
+    from graphql.language import FieldNode, FragmentDefinitionNode, FragmentSpreadNode, InlineFragmentNode, VariableNode
+    from multidict import CIMultiDict
+    from opentelemetry.trace import SpanKind, StatusCode
+    from yarl import URL
+
+    import operation_tracing as tracing
+
+    GRAPHQL_PATHS = {"/v1/graphql", "/graphql"}
+    SESSION_KEY = "suncoast.rum_session_id"
+    GRAPHQL_NAME = re.compile(r"[A-Za-z_][A-Za-z_0-9]{0,127}\Z")
+    PROTOCOLS = {"graphql-transport-ws", "graphql-ws"}
+    FORWARDABLE_CLOSE_CODES = {code.value for code in WSCloseCode} - {1005, 1006, 1015}
+    MAX_OBSERVED_FRAME = 2 * 1024 * 1024
+    MAX_TRACKED_OPERATIONS = 128
+    HOP_HEADERS = {
+      "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+      "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade",
+    }
+    SESSION = web.AppKey("session", ClientSession)
+    UPSTREAM = web.AppKey("upstream", str)
+
+
+    def object_from(frame):
+      if not isinstance(frame, str) or len(frame) > MAX_OBSERVED_FRAME:
+        return {}
+      try:
+        value = json.loads(frame)
+      except (ValueError, RecursionError):
+        return {}
+      return value if isinstance(value, dict) else {}
+
+
+    def close_code(code, fallback):
+      if code in FORWARDABLE_CLOSE_CODES or (code is not None and 3000 <= code <= 4999):
+        return code
+      return fallback
+
+
+    def session_from_baggage(baggage):
+      if not isinstance(baggage, str) or len(baggage) > 8192:
+        return None
+      entries = []
+      for member in baggage.split(","):
+        key, _, value = member.partition("=")
+        if key.strip() == SESSION_KEY:
+          entries.append(value.split(";", 1)[0].strip())
+      return tracing.session_id(entries[0]) if len(entries) == 1 else None
+
+
+    def proxy_headers(source, websocket=False):
+      blocked = HOP_HEADERS | {name.strip().lower() for header in source.getall("Connection", []) for name in header.split(",")}
+      return CIMultiDict((name, value) for name, value in source.items() if name.lower() not in blocked
+          and not (websocket and name.lower().startswith("sec-websocket-")))
+
+
+    def begin(protocol, session, operation=None):
+      if not tracing.TRACER:
+        return None
+      label = operation if isinstance(operation, str) and GRAPHQL_NAME.fullmatch(operation) else "GraphQL operation"
+      attributes = {"rpc.system": "graphql", "network.protocol.name": protocol}
+      if session:
+        attributes[SESSION_KEY] = session
+      return tracing.TRACER.start_span(label, kind=SpanKind.SERVER, attributes=attributes)
+
+
+    def propagate_async_context(payload, span):
+      """Pass a per-operation parent into the existing JSON action input."""
+      query = payload.get("query")
+      variables = payload.get("variables")
+      if not isinstance(query, str) or "publish_async_request" not in query or not isinstance(variables, dict):
+        return False
+      try:
+        document = parse(query, max_tokens=4096)
+        operation = get_operation_ast(document, payload.get("operationName"))
+      except (GraphQLError, RecursionError, TypeError):
+        return False
+      if operation is None:
+        return False
+      fragments = {part.name.value: part for part in document.definitions if isinstance(part, FragmentDefinitionNode)}
+      pending = list(operation.selection_set.selections)
+      seen = set()
+      traced = False
+      while pending:
+        choice = pending.pop()
+        if isinstance(choice, InlineFragmentNode):
+          pending.extend(choice.selection_set.selections)
+        elif isinstance(choice, FragmentSpreadNode):
+          name = choice.name.value
+          if name not in seen and name in fragments:
+            seen.add(name)
+            pending.extend(fragments[name].selection_set.selections)
+        elif isinstance(choice, FieldNode) and choice.name.value == "publish_async_request":
+          for argument in choice.arguments:
+            if argument.name.value == "input" and isinstance(argument.value, VariableNode):
+              value = variables.get(argument.value.name.value)
+              if isinstance(value, dict):
+                value["_suncoast_operation_traceparent"] = tracing.traceparent(span)
+                traced = True
+      return traced
+
+
+    class SocketOperations:
+      def __init__(self, session):
+        self.session = session
+        self.pending = {}
+
+      def client_frame(self, frame):
+        data = object_from(frame)
+        kind = data.get("type")
+        payload = data.get("payload")
+        if kind == "connection_init" and isinstance(payload, dict):
+          nested = payload.get("headers")
+          headers = nested if isinstance(nested, dict) else payload
+          self.session = session_from_baggage(next((value for name, value in headers.items() if name.lower() == "baggage"), None)) or self.session
+        request_id = data.get("id")
+        if not isinstance(request_id, str) or len(request_id) > 256:
+          return frame
+        if kind in ("complete", "stop"):
+          self.finish(request_id, "cancelled")
+        if (kind not in ("subscribe", "start") or not isinstance(payload, dict)
+            or request_id in self.pending or len(self.pending) >= MAX_TRACKED_OPERATIONS):
+          return frame
+        span = begin("websocket", self.session, payload.get("operationName"))
+        if span is not None:
+          self.pending[request_id] = (span, self.session)
+          if span.get_span_context().trace_flags.sampled and propagate_async_context(payload, span):
+            return json.dumps(data, separators=(",", ":"), ensure_ascii=True)
+        return frame
+
+      def server_frame(self, frame):
+        data = object_from(frame)
+        request_id = data.get("id")
+        kind = data.get("type")
+        if not isinstance(request_id, str) or kind not in ("next", "data", "error", "complete"):
+          return frame
+        payload = data.get("payload")
+        failed = kind == "error" or (isinstance(payload, dict) and bool(payload.get("errors")))
+        finished = self.finish(request_id, "error" if failed else "completed")
+        if finished is None or kind not in ("next", "data") or not isinstance(payload, dict):
+          return frame
+        span, session = finished
+        if not session or not span.get_span_context().trace_flags.sampled:
+          return frame
+        extensions = payload.get("extensions")
+        if extensions is not None and not isinstance(extensions, dict):
+          return frame
+        payload["extensions"] = {
+          **(extensions or {}),
+          "suncoast_trace": {"trace_id": f"{span.get_span_context().trace_id:032x}", "rum_session_id": session},
+        }
+        return json.dumps(data, separators=(",", ":"), ensure_ascii=True)
+
+      def finish(self, request_id, outcome):
+        operation = self.pending.pop(request_id, None)
+        if operation is None:
+          return None
+        span, _ = operation
+        span.set_attribute("graphql.operation.outcome", outcome)
+        if outcome == "error":
+          span.set_status(StatusCode.ERROR)
+        span.end()
+        return operation
+
+      def close(self):
+        for request_id in list(self.pending):
+          self.finish(request_id, "disconnected")
+
+
+    async def forward_socket(source, target, transform):
+      async for message in source:
+        match message.type:
+          case WSMsgType.TEXT:
+            await target.send_str(transform(message.data))
+          case WSMsgType.BINARY:
+            await target.send_bytes(message.data)
+          case WSMsgType.PING:
+            await target.ping(message.data)
+          case WSMsgType.PONG:
+            await target.pong(message.data)
+          case WSMsgType.ERROR:
+            break
+
+
+    async def websocket(request, target):
+      protocols = tuple(name.strip() for name in request.headers.get("Sec-WebSocket-Protocol", "").split(",") if name.strip() in PROTOCOLS)
+      options = {"autoping": False, "max_msg_size": 0}
+      headers = proxy_headers(request.headers, websocket=True)
+      operations = SocketOperations(session_from_baggage(request.headers.get("Baggage")))
+      async with AsyncExitStack() as connection:
+        async with asyncio.timeout(15):
+          upstream = await connection.enter_async_context(
+            request.app[SESSION].ws_connect(target, protocols=protocols, headers=headers, **options))
+        downstream = web.WebSocketResponse(protocols=(upstream.protocol,) if upstream.protocol else (), **options)
+        await downstream.prepare(request)
+        client_task = asyncio.create_task(forward_socket(downstream, upstream, operations.client_frame))
+        server_task = asyncio.create_task(forward_socket(upstream, downstream, operations.server_frame))
+        try:
+          await asyncio.wait((client_task, server_task), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+          operations.close()
+          for task in (client_task, server_task):
+            task.cancel()
+          await asyncio.gather(client_task, server_task, return_exceptions=True)
+          if not downstream.closed:
+            with suppress(ConnectionError, RuntimeError):
+              await downstream.close(code=close_code(upstream.close_code, 1011))
+          if not upstream.closed:
+            await upstream.close(code=close_code(downstream.close_code, 1000))
+        return downstream
+
+
+    async def proxy(request):
+      target = URL(request.app[UPSTREAM] + request.rel_url.raw_path_qs, encoded=True)
+      span = None
+      try:
+        if request.path in GRAPHQL_PATHS:
+          if request.headers.get("Upgrade", "").lower() == "websocket":
+            return await websocket(request, target)
+          if request.method in ("GET", "POST"):
+            span = begin("http", session_from_baggage(request.headers.get("Baggage")), request.query.get("operationName"))
+        headers = proxy_headers(request.headers)
+        if span is not None and (parent := tracing.traceparent(span)):
+          headers["traceparent"] = parent
+        body = request.content if request.can_read_body else None
+        async with request.app[SESSION].request(request.method, target, data=body,
+            headers=headers, timeout=ClientTimeout(total=None, sock_connect=5, sock_read=120),
+            allow_redirects=False) as backend:
+          if span is not None:
+            span.set_attribute("http.response.status_code", backend.status)
+            if backend.status >= 400:
+              span.set_status(StatusCode.ERROR)
+          response = web.StreamResponse(status=backend.status, headers=proxy_headers(backend.headers))
+          await response.prepare(request)
+          async for chunk in backend.content.iter_chunked(65536):
+            await response.write(chunk)
+          return response
+      except (ClientError, TimeoutError) as error:
+        if span is not None:
+          span.set_status(StatusCode.ERROR)
+        if isinstance(error, TimeoutError):
+          raise web.HTTPGatewayTimeout() from None
+        raise web.HTTPBadGateway() from None
+      finally:
+        if span is not None:
+          span.end()
+
+
+    async def session_lifecycle(app):
+      async with ClientSession(timeout=ClientTimeout(total=None, sock_connect=5, sock_read=None),
+          cookie_jar=DummyCookieJar(), auto_decompress=False, skip_auto_headers={"Accept-Encoding", "User-Agent", "Content-Type"}) as session:
+        app[SESSION] = session
+        yield
+
+
+    def application(upstream):
+      app = web.Application(handler_args={"auto_decompress": False})
+      app[UPSTREAM] = upstream.rstrip("/")
+      app.cleanup_ctx.append(session_lifecycle)
+      app.router.add_route("*", "/{path:.*}", proxy)
+      return app
+
+
+    if __name__ == "__main__":
+      web.run_app(application(os.environ["HASURA_ENGINE_URL"]), host="0.0.0.0", port=8080,
+          handler_cancellation=True, access_log=None)
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: graphql-trace-gateway
+  namespace: graphql
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: graphql-trace-gateway
+  namespace: graphql
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+    reloader.stakater.com/auto: "true"
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: graphql-trace-gateway
+  template:
+    metadata:
+      labels:
+        app: graphql-trace-gateway
+      annotations:
+        linkerd.io/inject: "enabled"
+    spec:
+      serviceAccountName: graphql-trace-gateway
+      containers:
+        - name: gateway
+          image: python:3.12-slim
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              pip install --no-cache-dir --disable-pip-version-check \
+                -r /opt/telemetry/requirements.txt aiohttp==3.14.5 graphql-core==3.2.8
+              exec python /opt/gateway/ingress.py
+          env:
+            - name: PYTHONPATH
+              value: /opt/telemetry
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: HASURA_ENGINE_URL
+              value: http://hasura-engine.graphql.svc.cluster.local:8080
+            - name: OTEL_SERVICE_NAME
+              value: graphql-ingress
+            - name: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
+              valueFrom:
+                configMapKeyRef:
+                  name: graphql-operation-tracing
+                  key: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
+          ports:
+            - name: http
+              containerPort: 8080
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 4
+          volumeMounts:
+            - name: gateway
+              mountPath: /opt/gateway
+              readOnly: true
+            - name: operation-tracing
+              mountPath: /opt/telemetry
+              readOnly: true
+      volumes:
+        - name: gateway
+          configMap:
+            name: graphql-trace-gateway
+        - name: operation-tracing
+          configMap:
+            name: graphql-operation-tracing
+            items:
+              - key: operation_tracing.py
+                path: operation_tracing.py
+              - key: requirements.txt
+                path: requirements.txt
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hasura-engine
+  namespace: graphql
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  selector:
+    app: hasura
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: graphql-trace-gateway
+  namespace: graphql
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  selector:
+    app: graphql-trace-gateway
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080

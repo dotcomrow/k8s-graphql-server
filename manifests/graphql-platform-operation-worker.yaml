@@ -19,6 +19,7 @@ data:
     import socket
     import time
     import traceback
+    from contextlib import nullcontext
     import urllib.error
     import urllib.parse
     import urllib.request
@@ -26,6 +27,12 @@ data:
 
     from kafka import KafkaConsumer, KafkaProducer
     from kafka.structs import OffsetAndMetadata, TopicPartition
+
+    # Older pods can see this ConfigMap before they receive the tracing mount.
+    tracing = None
+    if os.environ.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"):
+      from opentelemetry.trace import SpanKind
+      import operation_tracing as tracing
 
     REQUEST_TOPIC = os.environ.get("REQUEST_TOPIC", "graphql.async.requests.v1").strip()
     RESPONSE_TOPIC = os.environ.get("RESPONSE_TOPIC", "graphql.async.responses.v1").strip()
@@ -111,7 +118,7 @@ data:
         "sasl_plain_password": password,
       }
 
-    def publish(producer, request_id, client_id, status, metadata, reply_topic, **extra):
+    def publish(producer, request_id, client_id, status, metadata, reply_topic, trace_headers=None, **extra):
       message = {
         "spec_version": "async.response.v1",
         "request_id": request_id,
@@ -126,6 +133,7 @@ data:
         reply_topic,
         key=request_id.encode("utf-8"),
         value=json.dumps(message, separators=(",", ":"), ensure_ascii=False).encode("utf-8"),
+        headers=trace_headers or [],
       ).get(timeout=20)
 
     def commit(consumer, record):
@@ -429,12 +437,16 @@ data:
         producer, request_id, client_id, "running", metadata, reply_topic,
         progress={"sequence": 1, "percent": 10, "phase": "dispatch", "message": f"Dispatching {operation}", "updated_at": iso_now()},
       )
-      result = dispatch(operation, payload, request_id, tokens, client_id, metadata, options, envelope.get("operation_authorization"))
-      publish(
-        producer, request_id, client_id, "succeeded", metadata, reply_topic,
-        progress={"sequence": 2, "percent": 100, "phase": "accepted", "message": "Platform service accepted the command", "updated_at": iso_now()},
-        response_payload=result,
-      )
+      rum_session, parent = tracing.kafka_context(record) if tracing else (None, None)
+      operation_span = tracing.span("Kafka process platform operation", SpanKind.CONSUMER, rum_session, parent) if parent else nullcontext()
+      with operation_span as span:
+        result = dispatch(operation, payload, request_id, tokens, client_id, metadata, options, envelope.get("operation_authorization"))
+        publish(
+          producer, request_id, client_id, "succeeded", metadata, reply_topic,
+          progress={"sequence": 2, "percent": 100, "phase": "accepted", "message": "Platform service accepted the command", "updated_at": iso_now()},
+          response_payload=result,
+          trace_headers=tracing.kafka_headers(span, rum_session) if tracing else None,
+        )
 
     def main():
       signal.signal(signal.SIGTERM, signal_handler)
@@ -519,7 +531,9 @@ spec:
       labels:
         app: graphql-platform-operation-worker
       annotations:
-        linkerd.io/inject: "disabled"
+        # Authenticate OTLP while preserving the existing service connections.
+        linkerd.io/inject: "enabled"
+        config.linkerd.io/skip-outbound-ports: "1-4317,4319-65535"
         reloader.stakater.com/auto: "true"
         platform.suncoast.systems/operation-authorization-revision: "v1"
         vault.hashicorp.com/agent-inject: "true"
@@ -546,6 +560,15 @@ spec:
           image: python:3.12-slim
           imagePullPolicy: IfNotPresent
           env:
+            - name: OTEL_SERVICE_NAME
+              value: graphql-platform-operation-worker
+            - name: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
+              valueFrom:
+                configMapKeyRef:
+                  name: graphql-operation-tracing
+                  key: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
+            - name: PYTHONPATH
+              value: /opt/telemetry
             - { name: PYTHONUNBUFFERED, value: "1" }
             - { name: KAFKA_BOOTSTRAP_SERVERS, value: "kafka.kafka.svc.internal.lan:9092" }
             - { name: REQUEST_TOPIC, value: "graphql.async.requests.v1" }
@@ -556,7 +579,8 @@ spec:
           args:
             - |
               set -euo pipefail
-              pip install --no-cache-dir --disable-pip-version-check "kafka-python>=2.0.2,<3.0.0"
+              pip install --no-cache-dir --disable-pip-version-check \
+                -r /opt/telemetry/requirements.txt "kafka-python>=2.0.2,<3.0.0"
               exec python /opt/config/worker.py
           readinessProbe:
             exec:
@@ -569,9 +593,16 @@ spec:
             initialDelaySeconds: 30
             periodSeconds: 20
           volumeMounts:
+            - { name: operation-tracing, mountPath: /opt/telemetry, readOnly: true }
             - { name: worker-config, mountPath: /opt/config, readOnly: true }
             - { name: preview-registry-writer, mountPath: /var/run/secrets/preview-registry, readOnly: true }
       volumes:
+        - name: operation-tracing
+          configMap:
+            name: graphql-operation-tracing
+            items:
+              - { key: operation_tracing.py, path: operation_tracing.py }
+              - { key: requirements.txt, path: requirements.txt }
         - name: worker-config
           configMap: { name: graphql-platform-operation-worker, defaultMode: 0555 }
         - name: preview-registry-writer

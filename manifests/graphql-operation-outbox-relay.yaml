@@ -188,8 +188,9 @@ data:
               conn.commit()
               continue
           parent = tracing.outbox_parent(payload)
-          rum_session_id = tracing.echo_session(payload) if parent else None
-          with tracing.span("Kafka publish echo request", SpanKind.PRODUCER, rum_session_id, parent) as span:
+          rum_session_id = tracing.session_id(payload["trace"].get("rum_session_id")) if parent else None
+          name = "Kafka publish echo request" if tracing.echo_session(payload) else "Kafka publish operation request"
+          with tracing.span(name, SpanKind.PRODUCER, rum_session_id, parent) as span:
             value = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
             record = producer.send(
               str(topic),

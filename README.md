@@ -410,3 +410,30 @@ and the existing Kafka topics. Its admission policy requires a verified
 Internal-realm identity matching the session principal. It accepts only an
 app UUID and a list, build, sign, or upload action. Store dispatches are
 never scheduled or retried automatically.
+
+### GraphQL ingress tracing
+
+The private `graphql-trace-gateway` service records an ingress span for HTTP
+GraphQL requests and for the first result of each multiplexed WebSocket
+operation. It forwards authentication and GraphQL traffic to Hasura and
+preserves both GraphQL WebSocket subprotocols. It records timings, operation
+names, outcomes, and a validated RUM session ID. Payloads, variables, and
+authentication headers stay out of spans.
+
+For queued actions with the standard JSON input variable, the gateway passes
+the operation's trace context into the publisher and Kafka. The outbox relay,
+operation probe, platform operation worker, and response writer continue the
+trace. Other consumers can continue it by extracting the existing Kafka
+`traceparent` header. A sampled WebSocket operation with a RUM session receives
+the link in `extensions.suncoast_trace`.
+
+Validate the private service behind its own ClusterIP before switching the
+existing Hasura service selector in a separate reviewed rollout. The current
+client route stays on Hasura while the private service is staged.
+
+Run the gateway contract tests with Python 3.12 and the manifest's pinned
+dependencies plus PyYAML installed.
+
+```sh
+python scripts/test-graphql-trace-gateway.py
+```

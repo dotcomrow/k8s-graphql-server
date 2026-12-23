@@ -251,6 +251,12 @@ Published Kafka request envelope (`graphql.async.requests.v1`):
 }
 ```
 
+When the shared shell supplies a RUM session ID, the publisher carries the
+validated UUID as `trace.rum_session_id` and logs it with the accepted request
+ID. Use the same value as OpenObserve's RUM session ID to correlate the request.
+The optional tag represents telemetry only. RUM trace waterfalls require
+exported spans with a matching per-operation trace ID.
+
 GraphQL mutation example:
 
 ```graphql

@@ -1040,7 +1040,6 @@ data:
           with conn.cursor(row_factory=integrations.dict_row) as auth_cursor:
             scope = integrations.check_scope(auth_cursor, integration_authorization, message)
           outbox_message = {**outbox_message, "integration": scope}
-        outbox_payload = json.dumps(outbox_message, separators=(",", ":"), ensure_ascii=False)
         with conn.cursor() as cur:
           cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (client_id,))
           cur.execute(SELECT_EXISTING_SQL, (request_id,))
@@ -1071,6 +1070,17 @@ data:
           )
           row = cur.fetchone()
           if row:
+            channel = protected_route.get("signal_feedback_owner_channel") if protected_route else None
+            if channel:
+              cur.execute(
+                "SELECT owner_id FROM graphql.signal_feedback_topic_owners WHERE topic_id = %s AND release_channel = %s",
+                (int(message["payload"]["topicId"]), channel),
+              )
+              owner = cur.fetchone()
+              if not owner:
+                raise RequestError(404, "Signal feedback topic is unavailable in this release channel")
+              outbox_message = {**outbox_message, "payload": {**message["payload"], "recipient_user_id": owner[0]}}
+            outbox_payload = json.dumps(outbox_message, separators=(",", ":"), ensure_ascii=False)
             cur.execute(
               INSERT_OUTBOX_SQL,
               (

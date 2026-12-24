@@ -84,6 +84,46 @@ data:
             }
           }
         },
+        "signal-preview-feedback-staff": {
+          "operation": "reply",
+          "operation_type": "signal.preview.feedback.staff.reply",
+          "operation_version": "1.0.0",
+          "request_topic": "signal.preview.feedback.staff.requests.v1",
+          "response_topic": "signal.preview.feedback.staff.responses.v1",
+          "max_queue_seconds": 120,
+          "active_roles": [
+            "user"
+          ],
+          "issuer_scope": "internal",
+          "principal_pattern": "google:[A-Za-z0-9_-]{1,128}",
+          "all_memberships": [
+            "k8s_discourse_admins"
+          ],
+          "signal_feedback_owner_channel": "preview",
+          "payload_schema": {
+            "$ref": "#/$defs/signalFeedbackReply"
+          }
+        },
+        "signal-production-feedback-staff": {
+          "operation": "reply",
+          "operation_type": "signal.production.feedback.staff.reply",
+          "operation_version": "1.0.0",
+          "request_topic": "signal.production.feedback.staff.requests.v1",
+          "response_topic": "signal.production.feedback.staff.responses.v1",
+          "max_queue_seconds": 120,
+          "active_roles": [
+            "user"
+          ],
+          "issuer_scope": "internal",
+          "principal_pattern": "google:[A-Za-z0-9_-]{1,128}",
+          "all_memberships": [
+            "k8s_discourse_admins"
+          ],
+          "signal_feedback_owner_channel": "production",
+          "payload_schema": {
+            "$ref": "#/$defs/signalFeedbackReply"
+          }
+        },
         "signal-preview-feedback": {
           "operation": "submit",
           "operation_type": "signal.preview.feedback.submit",
@@ -643,6 +683,15 @@ data:
               "minimum": 1,
               "maximum": 2147483646
             }
+          }
+        },
+        "signalFeedbackReply": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["topicId", "message"],
+          "properties": {
+            "topicId": {"type": "string", "pattern": "^[1-9][0-9]{0,11}$"},
+            "message": {"type": "string", "minLength": 1, "maxLength": 240, "pattern": "\\S"}
           }
         },
         "signalFeedback": {

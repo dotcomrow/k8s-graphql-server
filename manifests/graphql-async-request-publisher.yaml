@@ -1018,7 +1018,7 @@ data:
       if protected_route and (protected_route.get("identity") == "verified_account_email" or protected_route.get("forward_verified_email") is True):
         private_fields = {"verified_email"}
         if protected_route.get("redact_native_registration"):
-          private_fields.add("firebaseId")
+          private_fields.update(("firebaseId", "apnsToken"))
         public_payload = {key: value for key, value in message["payload"].items() if key not in private_fields}
         request_payload = json.dumps({**message, "payload": public_payload}, separators=(",", ":"), ensure_ascii=False)
       request_topic = protected_route["request_topic"] if protected_route else KAFKA_REQUEST_TOPIC

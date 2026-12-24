@@ -832,17 +832,21 @@ data:
       )
       if store_release:
         if active_role != "user":
-          raise RequestError(403, "Android store releases require a signed-in Internal account")
-        if not isinstance(payload, dict) or set(payload) != {"app_id", "mode"}:
-          raise RequestError(400, "invalid Android store release payload")
+          raise RequestError(403, "Preview store releases require a signed-in Internal account")
+        if not isinstance(payload, dict) or set(payload) not in ({"app_id", "mode"}, {"app_id", "mode", "store"}):
+          raise RequestError(400, "invalid Preview store release payload")
+        store = payload.get("store", "android")
+        if store not in ("android", "ios", "macos", "windows"):
+          raise RequestError(400, "invalid Preview store target")
         app_id = payload.get("app_id")
         try:
           if str(uuid.UUID(app_id)) != app_id or str(uuid.UUID(request_id)) != request_id:
             raise ValueError()
         except (AttributeError, ValueError, TypeError):
-          raise RequestError(400, "Android store releases require UUID app and request identifiers") from None
-        if payload.get("mode") not in ("list", "build", "sign", "upload"):
-          raise RequestError(400, "invalid Android store release action")
+          raise RequestError(400, "Preview store releases require UUID app and request identifiers") from None
+        modes = ("list", "build", "sign", "upload") if store in ("android", "ios") else ("list", "build")
+        if payload.get("mode") not in modes:
+          raise RequestError(400, "invalid Preview store release action")
         protected_identity_decision(request_headers, client_id, "internal-store-release", "platform.app.android-release")
         handler_name = "platform-operation-worker"
         operation_name = "platform.app.android-release"

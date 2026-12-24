@@ -377,13 +377,15 @@ data:
       if operation == "platform.app.android-release":
         app_id = str(payload.get("app_id") or "").strip()
         mode = payload.get("mode")
-        if not app_id or mode not in ("list", "build", "sign", "upload"):
-          raise OperationError("INVALID_ANDROID_RELEASE", "app_id and a valid store action are required")
+        store = payload.get("store", "android")
+        modes = ("list", "build", "sign", "upload") if store in ("android", "ios") else ("list", "build")
+        if not app_id or store not in ("android", "ios", "macos", "windows") or mode not in modes:
+          raise OperationError("INVALID_ANDROID_RELEASE", "app_id and a valid Preview store action are required")
         try:
           return http_json(
             f"{PLATFORM_DEPLOY_URL}/internal/apps/{urllib.parse.quote(app_id, safe='')}/android-release",
             tokens["deploy"],
-            {"mode": mode, "request_id": request_id},
+            {"mode": mode, "request_id": request_id, "store": store},
             60,
           )
         except OperationError as error:

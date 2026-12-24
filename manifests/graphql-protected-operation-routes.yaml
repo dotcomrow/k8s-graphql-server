@@ -9,6 +9,82 @@ data:
   routes.json: |
     {
       "routes": {
+        "native-notification-devices-preview": {
+          "request_topic": "account.native-devices.preview.requests.v1",
+          "response_topic": "account.native-devices.preview.responses.v1",
+          "max_queue_seconds": 60,
+          "active_roles": [
+            "user"
+          ],
+          "issuer_scope": "internal",
+          "principal_pattern": "google:[A-Za-z0-9_-]{1,128}",
+          "forward_verified_email": true,
+          "all_memberships": [
+            "k8s_discourse_admins"
+          ],
+          "redact_native_registration": true,
+          "operations": {
+            "configure": {
+              "operation_type": "account.native-devices.preview.configure",
+              "operation_version": "1.0.0",
+              "payload_schema": {
+                "$ref": "#/$defs/nativeDevice_configure"
+              }
+            },
+            "register": {
+              "operation_type": "account.native-devices.preview.register",
+              "operation_version": "1.0.0",
+              "payload_schema": {
+                "$ref": "#/$defs/nativeDevice_register"
+              }
+            },
+            "revoke": {
+              "operation_type": "account.native-devices.preview.revoke",
+              "operation_version": "1.0.0",
+              "payload_schema": {
+                "$ref": "#/$defs/nativeDevice_revoke"
+              }
+            }
+          }
+        },
+        "native-notification-devices-production": {
+          "request_topic": "account.native-devices.production.requests.v1",
+          "response_topic": "account.native-devices.production.responses.v1",
+          "max_queue_seconds": 60,
+          "active_roles": [
+            "user"
+          ],
+          "issuer_scope": "internal",
+          "principal_pattern": "google:[A-Za-z0-9_-]{1,128}",
+          "forward_verified_email": true,
+          "all_memberships": [
+            "k8s_discourse_admins"
+          ],
+          "redact_native_registration": true,
+          "operations": {
+            "configure": {
+              "operation_type": "account.native-devices.production.configure",
+              "operation_version": "1.0.0",
+              "payload_schema": {
+                "$ref": "#/$defs/nativeDevice_configure"
+              }
+            },
+            "register": {
+              "operation_type": "account.native-devices.production.register",
+              "operation_version": "1.0.0",
+              "payload_schema": {
+                "$ref": "#/$defs/nativeDevice_register"
+              }
+            },
+            "revoke": {
+              "operation_type": "account.native-devices.production.revoke",
+              "operation_version": "1.0.0",
+              "payload_schema": {
+                "$ref": "#/$defs/nativeDevice_revoke"
+              }
+            }
+          }
+        },
         "account-notification-devices": {
           "request_topic": "account.notification-devices.requests.v1",
           "response_topic": "account.notification-devices.responses.v1",
@@ -682,6 +758,40 @@ data:
               "type": "integer",
               "minimum": 1,
               "maximum": 2147483646
+            }
+          }
+        },
+        "nativeDevice_configure": {
+          "type": "object",
+          "additionalProperties": false,
+          "maxProperties": 0
+        },
+        "nativeDevice_register": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "installationId",
+            "firebaseId"
+          ],
+          "properties": {
+            "installationId": {
+              "$ref": "#/$defs/account_device_uuid"
+            },
+            "firebaseId": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{22}$"
+            }
+          }
+        },
+        "nativeDevice_revoke": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "installationId"
+          ],
+          "properties": {
+            "installationId": {
+              "$ref": "#/$defs/account_device_uuid"
             }
           }
         },

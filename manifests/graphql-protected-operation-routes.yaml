@@ -17,7 +17,7 @@ data:
             "user"
           ],
           "issuer_scope": "internal",
-          "principal_pattern": "google:[A-Za-z0-9_-]{1,128}",
+          "principal_pattern": "(?:google:[A-Za-z0-9_-]{1,128}|github:[0-9]{1,128})",
           "forward_verified_email": true,
           "all_memberships": [
             "k8s_discourse_admins"
@@ -55,7 +55,7 @@ data:
             "user"
           ],
           "issuer_scope": "internal",
-          "principal_pattern": "google:[A-Za-z0-9_-]{1,128}",
+          "principal_pattern": "(?:google:[A-Za-z0-9_-]{1,128}|github:[0-9]{1,128})",
           "forward_verified_email": true,
           "all_memberships": [
             "k8s_discourse_admins"
@@ -171,7 +171,7 @@ data:
             "user"
           ],
           "issuer_scope": "internal",
-          "principal_pattern": "google:[A-Za-z0-9_-]{1,128}",
+          "principal_pattern": "(?:google:[A-Za-z0-9_-]{1,128}|github:[0-9]{1,128})",
           "all_memberships": [
             "k8s_discourse_admins"
           ],
@@ -191,7 +191,7 @@ data:
             "user"
           ],
           "issuer_scope": "internal",
-          "principal_pattern": "google:[A-Za-z0-9_-]{1,128}",
+          "principal_pattern": "(?:google:[A-Za-z0-9_-]{1,128}|github:[0-9]{1,128})",
           "all_memberships": [
             "k8s_discourse_admins"
           ],

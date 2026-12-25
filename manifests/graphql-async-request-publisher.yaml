@@ -818,13 +818,16 @@ data:
       ):
         raise RequestError(403, "operation is unavailable to the account notification devices role")
       registry_operation = operation_name.lower()
+      if registry_operation in (
+          "platform.registry.preview.inventory.read", "platform.registry.preview.detail.read",
+          "platform.registry.auth-app.update", "platform.registry.mfe.promote",
+      ):
+        raise RequestError(403, "The separate registry preview deployment is UI-only")
       registry_read = registry_operation in (
         "platform.registry.inventory.read", "platform.registry.detail.read",
-        "platform.registry.preview.inventory.read", "platform.registry.preview.detail.read",
       )
       registry_production_promotion = registry_operation == "platform.registry.mfe.promote-production"
-      registry_preview_write = registry_operation in ("platform.registry.auth-app.update", "platform.registry.mfe.promote")
-      registry_write = registry_preview_write or registry_production_promotion
+      registry_write = registry_production_promotion
       operation_authorization = None
       store_release = (
         handler_name.lower() == "platform-operation-worker"
@@ -869,10 +872,6 @@ data:
                      for key in ("module_key", "module_version"))
           ):
             raise RequestError(400, "Production promotion requires a saved Preview release")
-          if registry_operation == "platform.registry.mfe.promote" and (
-              payload.get("source_channel") != "prod" or payload.get("target_channel") != "preview"
-          ):
-            raise RequestError(403, "Registry promotion destination must be Preview")
           try:
             parsed_id = uuid.UUID(request_id)
             if parsed_id.version != 4 or str(parsed_id) != request_id:
@@ -885,8 +884,7 @@ data:
         } if registry_production_promotion else None
         decision = protected_identity_decision(
           request_headers, client_id,
-          ("internal-registry-production-promote" if registry_production_promotion else
-           "internal-registry-preview-write" if registry_preview_write else "internal-registry-read"),
+          ("internal-registry-production-promote" if registry_production_promotion else "internal-registry-read"),
           registry_operation,
           grant,
         )
@@ -898,8 +896,6 @@ data:
           "result_retention_seconds": 900,
           "max_attempts": 1,
         }
-        if registry_preview_write or decision.get("registry_preview_write_allowed") is True:
-          metadata["registry_preview_write_allowed"] = True
         if decision.get("registry_production_promotion_allowed") is True:
           metadata["registry_production_promotion_allowed"] = True
         if registry_production_promotion:

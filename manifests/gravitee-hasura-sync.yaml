@@ -1128,13 +1128,7 @@ data:
         "issuer_scope": "internal",
         "operations": [
             "platform.registry.inventory.read", "platform.registry.detail.read",
-            "platform.registry.preview.inventory.read", "platform.registry.preview.detail.read",
         ],
-    }
-    PROTECTED_ROUTES["internal-registry-preview-write"] = {
-        "issuer_scope": "internal",
-        "operations": ["platform.registry.auth-app.update", "platform.registry.mfe.promote"],
-        "all_memberships": ["suncoast-internal-registry-preview-operators"],
     }
     PROTECTED_ROUTES["internal-registry-production-promote"] = {
         "issuer_scope": "internal",
@@ -1594,11 +1588,6 @@ data:
                         result["allowed"] = protected_operation_is_authorized(
                             claims, payload.get("client_id"), payload.get("handler"), payload.get("operation")
                         )
-                        if result["allowed"] and payload.get("operation") == "platform.registry.preview.detail.read":
-                            result["registry_preview_write_allowed"] = protected_operation_is_authorized(
-                                claims, payload.get("client_id"), "internal-registry-preview-write",
-                                "platform.registry.auth-app.update",
-                            )
                         if result["allowed"] and payload.get("operation") == "platform.registry.detail.read":
                             result["registry_production_promotion_allowed"] = protected_operation_is_authorized(
                                 claims, payload.get("client_id"), "internal-registry-production-promote",

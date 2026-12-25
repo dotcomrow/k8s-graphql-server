@@ -58,8 +58,6 @@ data:
       "RUNTIME_STATUS_URL", "http://runtime-status-service.directus.svc.cluster.local:8080"
     ).rstrip("/")
     REGISTRY_ORIGIN = "https://cloudflare-mfe-module-registry-service.suncoast.systems"
-    PREVIEW_REGISTRY_ORIGIN = "https://cloudflare-mfe-module-registry-service-preview.suncoast.systems"
-    PREVIEW_REGISTRY_TOKEN_PATH = "/var/run/secrets/preview-registry/value"
     REGISTRY_USER_AGENT = "suncoast-graphql-platform-operation-worker/1.0"
     REGISTRY_RESPONSE_LIMIT = 256 * 1024
     REGISTRY_HISTORY_RESPONSE_LIMIT = 2 * 1024 * 1024
@@ -174,7 +172,7 @@ data:
       def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
-    def read_registry_inventory(payload, origin=REGISTRY_ORIGIN):
+    def read_registry_inventory(payload):
       collection = payload.get("collection")
       if not isinstance(collection, str) or collection not in REGISTRY_COLLECTIONS:
         raise OperationError("INVALID_REGISTRY_INVENTORY", "Unknown registry collection")
@@ -191,7 +189,7 @@ data:
       params = {filter_key: filter_value, "limit": limit, "offset": offset}
       if query:
         params["q"] = query
-      body = fetch_registry(path, params, origin=origin)
+      body = fetch_registry(path, params)
       items = body.get("items") if isinstance(body, dict) else None
       total = body.get("total") if isinstance(body, dict) else None
       if (not isinstance(items, list) or len(items) > limit
@@ -207,9 +205,9 @@ data:
         "has_more": offset + limit <= 50000 and offset + len(items) < total and len(items) == limit,
       }
 
-    def fetch_registry(path, params, response_limit=REGISTRY_RESPONSE_LIMIT, *, origin=REGISTRY_ORIGIN):
+    def fetch_registry(path, params, response_limit=REGISTRY_RESPONSE_LIMIT):
       request = urllib.request.Request(
-        f"{origin}{path}?{urllib.parse.urlencode(params)}",
+        f"{REGISTRY_ORIGIN}{path}?{urllib.parse.urlencode(params)}",
         headers={
           "Accept": "application/json",
           "User-Agent": REGISTRY_USER_AGENT,
@@ -231,7 +229,7 @@ data:
       except ValueError:
         raise OperationError("INVALID_REGISTRY_RESPONSE", "The registry returned an invalid response") from None
 
-    def read_registry_detail(payload, origin=REGISTRY_ORIGIN):
+    def read_registry_detail(payload):
       collection = payload.get("collection")
       key = payload.get("key")
       if not isinstance(key, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", key) is None:
@@ -239,7 +237,7 @@ data:
       if collection == "auth-apps":
         if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,127}", key) is None:
           raise OperationError("INVALID_REGISTRY_DETAIL", "Invalid Auth app slug")
-        item = fetch_registry(f"/api/auth/apps/{key}", {}, origin=origin)
+        item = fetch_registry(f"/api/auth/apps/{key}", {})
         if not isinstance(item, dict) or item.get("slug") != key:
           raise OperationError("INVALID_REGISTRY_RESPONSE", "The registry returned an invalid app")
         fields = ("slug", "display_name", "base_url", "base_urls", "enabled", "module_key", "updated_at")
@@ -254,7 +252,6 @@ data:
         f"/api/modules/{key}",
         {"versions_limit": limit, "versions_offset": offset},
         REGISTRY_HISTORY_RESPONSE_LIMIT,
-        origin=origin,
       )
       if not isinstance(body, dict) or not isinstance(body.get("module"), dict):
         raise OperationError("INVALID_REGISTRY_RESPONSE", "The registry returned an invalid MFE")
@@ -273,21 +270,12 @@ data:
         "total": total,
         "has_more": offset + limit <= 50000 and offset + len(versions) < total and len(versions) == limit,
         **({"queued_production_promotion": True}
-           if origin == REGISTRY_ORIGIN and body.get("queued_production_promotion") is True else {}),
+           if body.get("queued_production_promotion") is True else {}),
       }
 
-    def registry_token(path):
-      try:
-        with open(path, encoding="utf-8") as handle:
-          value = handle.read(130).strip()
-      except (OSError, UnicodeError):
-        return None
-      return value if re.fullmatch(r"[A-Za-z0-9_-]{43,128}", value) else None
-
     def write_registry(operation, payload, request_id, actor, metadata, options, authorization):
-      production = operation == "platform.registry.mfe.promote-production"
-      if not production and metadata.get("registry_preview_write_allowed") is not True:
-        raise OperationError("REGISTRY_WRITE_DENIED", "Registry write is not authorized")
+      if operation != "platform.registry.mfe.promote-production":
+        raise OperationError("REGISTRY_SANDBOX_ONLY", "The separate registry preview deployment is UI-only")
       if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9:._@-]{0,191}", actor):
         raise OperationError("REGISTRY_WRITE_DENIED", "Registry operator is invalid")
       try:
@@ -296,27 +284,17 @@ data:
           raise ValueError()
       except (TypeError, ValueError):
         raise OperationError("REGISTRY_WRITE_EXPIRED", "Registry write expired") from None
-      if production:
-        if payload.get("source_channel") != "preview" or payload.get("target_channel") != "prod":
-          raise OperationError("REGISTRY_WRITE_DENIED", "Production promotion requires a saved Preview release")
-        if not isinstance(authorization, str) or not 1 <= len(authorization) <= 4096:
-          raise OperationError("REGISTRY_WRITE_DENIED", "Production promotion requires signed authorization")
-        path = "/v1/internal-production/modules/promote"
-      elif operation == "platform.registry.mfe.promote":
-        if payload.get("source_channel") != "prod" or payload.get("target_channel") != "preview":
-          raise OperationError("REGISTRY_WRITE_DENIED", "Registry promotion destination must be Preview")
-        path = "/v1/internal-preview/modules/promote"
-      else:
-        path = "/v1/internal-preview/auth-apps/update"
-      token = authorization if production else registry_token(PREVIEW_REGISTRY_TOKEN_PATH)
-      if not token:
-        raise OperationError("REGISTRY_WRITE_UNAVAILABLE", "Registry writer is not configured")
+      if payload.get("source_channel") != "preview" or payload.get("target_channel") != "prod":
+        raise OperationError("REGISTRY_WRITE_DENIED", "Production promotion requires a saved Preview release")
+      if not isinstance(authorization, str) or not 1 <= len(authorization) <= 4096:
+        raise OperationError("REGISTRY_WRITE_DENIED", "Production promotion requires signed authorization")
+      path = "/v1/internal-production/modules/promote"
+      token = authorization
       data = json.dumps(payload, separators=(",", ":")).encode()
       if len(data) > 16384:
         raise OperationError("INVALID_REGISTRY_WRITE", "Registry request is too large")
-      origin = REGISTRY_ORIGIN if production else PREVIEW_REGISTRY_ORIGIN
       request = urllib.request.Request(
-        origin + path, data=data, method="POST", headers={
+        REGISTRY_ORIGIN + path, data=data, method="POST", headers={
           "Accept": "application/json",
           "Content-Type": "application/json",
           "Authorization": "Bearer " + token,
@@ -350,14 +328,12 @@ data:
             and production_promotion_available):
           detail["allowed_actions"] = ["mfe.promote-production"]
         return detail
-      if operation == "platform.registry.preview.inventory.read":
-        return read_registry_inventory(payload, PREVIEW_REGISTRY_ORIGIN)
-      if operation == "platform.registry.preview.detail.read":
-        detail = read_registry_detail(payload, PREVIEW_REGISTRY_ORIGIN)
-        if (metadata or {}).get("registry_preview_write_allowed") is True and registry_token(PREVIEW_REGISTRY_TOKEN_PATH):
-          detail["allowed_actions"] = ["auth-app.update"] if payload["collection"] == "auth-apps" else ["mfe.promote"]
-        return detail
-      if operation in ("platform.registry.auth-app.update", "platform.registry.mfe.promote", "platform.registry.mfe.promote-production"):
+      if operation in (
+          "platform.registry.preview.inventory.read", "platform.registry.preview.detail.read",
+          "platform.registry.auth-app.update", "platform.registry.mfe.promote",
+      ):
+        raise OperationError("REGISTRY_SANDBOX_ONLY", "The separate registry preview deployment is UI-only")
+      if operation == "platform.registry.mfe.promote-production":
         return write_registry(operation, payload, request_id, client_id, metadata or {}, options or {}, authorization)
       if operation in ("platform.app.deploy", "platform.app.destroy"):
         app_id = str(payload.get("app_id") or "").strip()
@@ -597,7 +573,6 @@ spec:
           volumeMounts:
             - { name: operation-tracing, mountPath: /opt/telemetry, readOnly: true }
             - { name: worker-config, mountPath: /opt/config, readOnly: true }
-            - { name: preview-registry-writer, mountPath: /var/run/secrets/preview-registry, readOnly: true }
       volumes:
         - name: operation-tracing
           configMap:
@@ -607,7 +582,4 @@ spec:
               - { key: requirements.txt, path: requirements.txt }
         - name: worker-config
           configMap: { name: graphql-platform-operation-worker, defaultMode: 0555 }
-        - name: preview-registry-writer
-          secret:
-            secretName: graphql-registry-preview-writer
-            optional: true
+

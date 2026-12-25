@@ -382,26 +382,23 @@ kubectl -n graphql rollout restart deploy/cloudflared
 
 Register an operation in [the route configuration](manifests/graphql-protected-operation-routes.yaml) to reuse the existing GraphQL action, outbox, Kafka relay, response writer, and client subscription. Declare its handler and operation, payload schema, audience realm, membership requirements, queue lifetime, and a dedicated request and response topic pair. The publisher uses the configured topics and validates the signed principal before queuing work. The response writer binds each receipt to the stored request, owner, and reply topic.
 
-### Internal Preview registry
+### MFE registry: one operational origin
 
-The Internal registry uses the existing platform operation worker for its Kafka
-requests and receives receipts through the shared GraphQL subscription. The
-normal inventory reads keep using the existing registry. The Preview inventory
-and detail actions read the separate Preview Worker and its D1 database.
+All Internal registry inventory and detail operations use the production registry
+at `https://cloudflare-mfe-module-registry-service.suncoast.systems`.
+The `preview` and `prod` release channels are independent of the registry
+deployment environment; both operational channels live in that one registry.
 
-The publisher authorizes Auth updates and MFE promotions through the Internal
-identity policy. Add approved operators to
-`suncoast-internal-registry-preview-operators` and refresh their sessions.
-Set the worker's dedicated credential in Vault at
-`secret/data/graphql-registry-preview-writer-token`, field `value`, before
-syncing this change. The registry Preview deployment must use the same
-credential. The worker reads the mounted secret for each write so rotation does
-not require restarting it.
+The separate registry preview deployment is reserved exclusively for testing changes
+to the registry's own UI. No platform application, Kafka operation, registry
+publisher, or asset consumer may use it. Legacy operations targeting the separate
+preview service are rejected before enqueueing and by the worker for already-queued
+requests. They must not be redirected to production writes. The worker no longer
+mounts the preview-registry writer credential.
 
-An Auth edit must supply the saved registration revision and preserve the owning
-module. Promotion may use a prod-labelled source already present in the Preview
-registry and can write only to its Preview channel. The operation ID is the
-promotion idempotency key.
+The existing signed production promotion operation remains available for saved
+Preview-channel releases in the production registry, with its existing authorization
+and idempotency requirements.
 
 Provision exact Kafka ACLs for the GraphQL relay and response writer and the owning application worker before enabling the route. The worker owns domain authorization and durable writes. The shared cleanup job removes expired transport receipts.
 

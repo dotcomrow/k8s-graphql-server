@@ -114,23 +114,29 @@ data:
         return schema
 
 
+    def declared_apps(extension):
+        if not isinstance(extension, dict) or not isinstance(extension.get("apps"), list):
+            return set()
+        return {app for app in extension["apps"] if isinstance(app, str) and APP_KEY.fullmatch(app)}
+
+
     def tool_metadata(api_slug, action_base, method, spec, path_item, operation, api_apps):
         if method not in SUPPORTED_METHODS or not isinstance(operation, dict):
             return None
-        api_bindings = EXISTING_BINDINGS.get(api_slug, {})
+        api_extension = spec.get("x-suncoast-mcp")
         extension = operation.get("x-suncoast-mcp")
-        if extension is False:
+        if api_extension is False or extension is False:
             return None
-        apps = set(api_apps) | {
+        api_bindings = EXISTING_BINDINGS.get(api_slug, {})
+        api_scope = set(api_apps) | declared_apps(api_extension)
+        apps = api_scope | {
             app for app, operations in api_bindings.items()
             if "*" in operations or action_base in operations
         }
         if isinstance(extension, dict) and "apps" in extension:
-            declared = extension["apps"]
-            if not isinstance(declared, list):
-                return None
-            # Operations may narrow the binding of their owning API.
-            apps.intersection_update(app for app in declared if isinstance(app, str))
+            operation_scope = declared_apps(extension)
+            # Shared APIs can bind individual operations without granting the whole API.
+            apps = apps.intersection(operation_scope) if api_scope else operation_scope
         apps = sorted(app for app in apps if APP_KEY.fullmatch(app))
         if not apps:
             return None

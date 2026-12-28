@@ -443,12 +443,13 @@ GraphQL introspection with the caller's delegated token. Tool calls route
 through those same Actions. The synchronizer leaves Action permissions and
 execution routes under the existing GraphQL and Gravitee configuration.
 
-Bind an API to one or more shell app keys with its Gravitee `mcp.apps` label.
-The label accepts the same delimited values as other sync labels. The stable
-app key is shared by production and preview. The caller's identity, MCP
-audience and GraphQL authorization remain environment-specific. An operation's
-`x-suncoast-mcp.apps` can narrow its API's app binding and
-`x-suncoast-mcp: false` suppresses the operation. The existing Research API
+Bind an API to shell app keys through the Gravitee `mcp.apps` label or the
+OpenAPI document's `x-suncoast-mcp.apps` array. The stable app key is shared by
+production and preview. The caller's identity, MCP audience and GraphQL
+authorization remain environment-specific. For shared APIs, set
+`x-suncoast-mcp.apps` on the specific operations instead. If the API has an
+app binding, the operation can narrow it. Set `x-suncoast-mcp: false` to
+suppress the API or operation. The existing Research API
 and the three Internal app inventory operations have migration bindings in
 the manifest.
 

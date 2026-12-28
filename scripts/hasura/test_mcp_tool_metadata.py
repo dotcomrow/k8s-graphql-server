@@ -37,11 +37,13 @@ class McpMetadataTest(unittest.TestCase):
         self.assertNotIn("draft", json.dumps(value))
         self.assertNotIn("Hasura", json.dumps(value))
 
-    def test_new_apps_inherit_api_binding_and_operation_can_only_narrow_it(self):
+    def test_api_bindings_can_be_narrowed_and_shared_endpoints_can_bind_directly(self):
         operation = {"x-suncoast-mcp": {"apps": ["new-app", "unrelated-app"]}}
         value = json.loads(describe("new_api", "fetch", "get", {}, {}, operation, ["new-app", "other"]).removeprefix(prefix))
         self.assertEqual(value["apps"], ["new-app"])
-        self.assertIsNone(describe("new_api", "fetch", "get", {}, {}, operation, []))
+        shared = json.loads(describe("shared_api", "fetch", "get", {}, {}, operation, []).removeprefix(prefix))
+        self.assertEqual(shared["apps"], ["new-app", "unrelated-app"])
+        self.assertIsNone(describe("new_api", "fetch", "get", {}, {}, {}, []))
         self.assertIsNone(describe("research_api", "fetch", "get", {}, {}, {"x-suncoast-mcp": False}, []))
 
     def test_publication_does_not_guess_auth_or_unsupported_schemas(self):

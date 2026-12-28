@@ -434,3 +434,26 @@ dependencies plus PyYAML installed.
 ```sh
 python scripts/test-graphql-trace-gateway.py
 ```
+
+## Generated MCP tool metadata
+
+The Gravitee synchronizer projects OpenAPI inputs into Hasura Action
+descriptions. Protected shell MCP endpoints read these descriptions through
+GraphQL introspection with the caller's delegated token. Tool calls route
+through those same Actions. The synchronizer leaves Action permissions and
+execution routes under the existing GraphQL and Gravitee configuration.
+
+Bind an API to shell app keys through the Gravitee `mcp.apps` label or the
+OpenAPI document's `x-suncoast-mcp.apps` array. The stable app key is shared by
+production and preview. The caller's identity, MCP audience and GraphQL
+authorization remain environment-specific. For shared APIs, set
+`x-suncoast-mcp.apps` on the specific operations instead. If the API has an
+app binding, the operation can narrow it. Set `x-suncoast-mcp: false` to
+suppress the API or operation. The existing Research API
+and the three Internal app inventory operations have migration bindings in
+the manifest.
+
+The generated inputs include JSON request bodies and declared path, query and
+app-context parameters. Unsupported descriptions are skipped individually and
+do not interrupt the regular Hasura Action sync. Existing unbound APIs keep
+their current GraphQL behavior.

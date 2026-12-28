@@ -457,3 +457,9 @@ The generated inputs include JSON request bodies and declared path, query and
 app-context parameters. Unsupported descriptions are skipped individually and
 do not interrupt the regular Hasura Action sync. Existing unbound APIs keep
 their current GraphQL behavior.
+
+## License
+
+Original work in this repository is licensed under the
+[GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`).
+Third-party materials and files with separate license notices retain their own terms.

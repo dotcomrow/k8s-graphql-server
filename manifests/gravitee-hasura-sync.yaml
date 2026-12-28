@@ -10,6 +10,185 @@ metadata:
   name: graphql-gravitee-sync
   namespace: graphql
 data:
+  mcp_tool_metadata.py: |
+    import json
+    import re
+
+    MARKER = "suncoast-mcp-v1:"
+    APP_KEY = re.compile(r"[a-z][a-z0-9-]{0,62}\Z")
+    SUPPORTED_METHODS = {"get", "head", "post", "put", "patch", "delete"}
+    ALLOWED_HEADERS = {"x-workspace-id", "if-match", "idempotency-key"}
+    RESERVED_PROPERTIES = {"__proto__", "prototype", "constructor"}
+    MAX_DESCRIPTION_BYTES = 20_000
+
+    # These applications predate the Gravitee mcp.apps binding. Derive their
+    # contracts from the same OpenAPI data as any newly registered application.
+    EXISTING_BINDINGS = {
+        "research_api": {"research": {"*"}},
+        "directus_api": {
+            "internal": {
+                "readitemsplatformapps",
+                "readitemsplatformappoperations",
+                "readitemsplatformappoperationsteps",
+            }
+        },
+    }
+
+
+    def text(value, limit):
+        return " ".join(value.split())[:limit] if isinstance(value, str) else ""
+
+
+    def reference(spec, value, location):
+        if not isinstance(value, dict):
+            raise ValueError("A schema or parameter object is required")
+        ref = value.get("$ref")
+        if ref is None:
+            return value
+        if not isinstance(ref, str) or not ref.startswith(f"#/components/{location}/"):
+            raise ValueError("Only local OpenAPI references are supported")
+        name = ref.split("/")[-1].replace("~1", "/").replace("~0", "~")
+        target = spec.get("components", {}).get(location, {}).get(name)
+        if not isinstance(target, dict) or "$ref" in target:
+            raise ValueError("Invalid reference")
+        return target
+
+
+    def schema_projection(spec, value, depth=0):
+        if depth > 12:
+            raise ValueError("Schema nesting limit reached")
+        source = reference(spec, value, "schemas")
+        composition = next((key for key in ("anyOf", "oneOf", "allOf") if key in source), None)
+        if composition:
+            alternatives = source[composition]
+            if not isinstance(alternatives, list) or not 1 <= len(alternatives) <= 12:
+                raise ValueError("Invalid schema variants")
+            return {composition: [schema_projection(spec, item, depth + 1) for item in alternatives]}
+        schema_type = source.get("type", "object" if "properties" in source else None)
+        allowed_types = {"object", "array", "string", "integer", "number", "boolean", "null"}
+        types = schema_type if isinstance(schema_type, list) else [schema_type]
+        if not all(isinstance(kind, str) and kind in allowed_types for kind in types):
+            raise ValueError("A typed JSON Schema is required")
+        result = {"type": schema_type}
+        if source.get("nullable") is True and "null" not in types:
+            result["type"] = [*types, "null"]
+        if "object" in types:
+            properties = source.get("properties", {})
+            if not isinstance(properties, dict) or len(properties) > 80 or RESERVED_PROPERTIES.intersection(properties):
+                raise ValueError("Invalid object fields")
+            result["properties"] = {
+                name: schema_projection(spec, child, depth + 1)
+                for name, child in properties.items()
+            }
+            additional = source.get("additionalProperties", False)
+            if additional is True and not properties:
+                # Free-form objects are intentionally omitted from the MCP interface.
+                raise ValueError("A typed object schema is required")
+            result["additionalProperties"] = (
+                schema_projection(spec, additional, depth + 1) if isinstance(additional, dict) else False
+            )
+            required = source.get("required", [])
+            if not isinstance(required, list) or any(not isinstance(name, str) or name not in properties for name in required):
+                raise ValueError("Invalid required fields")
+            if required:
+                result["required"] = required
+        if "array" in types:
+            result["items"] = schema_projection(spec, source.get("items"), depth + 1)
+        for key in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "minLength", "maxLength", "minItems", "maxItems"):
+            bound = source.get(key)
+            if type(bound) in (int, float):
+                result[key] = bound
+        values = source.get("enum")
+        if isinstance(values, list) and 0 < len(values) <= 100 and all(type(item) in (str, int, float, bool, type(None)) for item in values):
+            result["enum"] = values
+        description = text(source.get("description"), 240)
+        if description:
+            result["description"] = description
+        return result
+
+
+    def object_schema(fields, required):
+        schema = {"type": "object", "additionalProperties": False, "properties": fields}
+        if required:
+            schema["required"] = sorted(required)
+        return schema
+
+
+    def tool_metadata(api_slug, action_base, method, spec, path_item, operation, api_apps):
+        if method not in SUPPORTED_METHODS or not isinstance(operation, dict):
+            return None
+        api_bindings = EXISTING_BINDINGS.get(api_slug, {})
+        extension = operation.get("x-suncoast-mcp")
+        if extension is False:
+            return None
+        apps = set(api_apps) | {
+            app for app, operations in api_bindings.items()
+            if "*" in operations or action_base in operations
+        }
+        if isinstance(extension, dict) and "apps" in extension:
+            declared = extension["apps"]
+            if not isinstance(declared, list):
+                return None
+            # Operations may narrow the binding of their owning API.
+            apps.intersection_update(app for app in declared if isinstance(app, str))
+        apps = sorted(app for app in apps if APP_KEY.fullmatch(app))
+        if not apps:
+            return None
+
+        try:
+            parameters = {}
+            for scope in (path_item, operation):
+                for raw in scope.get("parameters", []):
+                    param = reference(spec, raw, "parameters")
+                    parameters[(param.get("in"), param.get("name"))] = param
+            groups = {"path": {}, "query": {}, "headers": {}}
+            required = {key: set() for key in groups}
+            json_query_parameters = []
+            for (location, name), param in parameters.items():
+                if location == "header" and isinstance(name, str) and name.lower() in ALLOWED_HEADERS:
+                    location = "headers"
+                    name = name.lower()
+                elif location not in {"path", "query"}:
+                    if param.get("required"):
+                        return None
+                    continue
+                if not isinstance(name, str) or not name or name in RESERVED_PROPERTIES:
+                    return None
+                param_schema = param.get("schema")
+                content_schema = (param.get("content") or {}).get("application/json", {}).get("schema")
+                if location == "query" and param_schema is None and content_schema is not None:
+                    resolved = reference(spec, content_schema, "schemas")
+                    groups[location][name] = (
+                        {"type": "object"} if resolved.get("type") == "object" and "properties" not in resolved
+                        else schema_projection(spec, resolved)
+                    )
+                    json_query_parameters.append(name)
+                else:
+                    groups[location][name] = schema_projection(spec, param_schema)
+                if location == "path" or param.get("required"):
+                    required[location].add(name)
+            fields = {key: object_schema(group, required[key]) for key, group in groups.items() if group}
+            required_groups = {key for key, names in required.items() if names}
+            if operation.get("requestBody"):
+                request_body = reference(spec, operation["requestBody"], "requestBodies")
+                fields["body"] = schema_projection(
+                    spec, request_body.get("content", {}).get("application/json", {}).get("schema")
+                )
+                if request_body.get("required"):
+                    required_groups.add("body")
+            descriptor = {
+                "apps": apps,
+                "title": text(operation.get("summary"), 120) or action_base,
+                "description": text(operation.get("description"), 500) or text(operation.get("summary"), 120) or action_base,
+                "method": method.upper(),
+                "inputSchema": object_schema(fields, required_groups),
+                "jsonQueryParameters": sorted(json_query_parameters),
+            }
+            encoded = json.dumps(descriptor, separators=(",", ":"), sort_keys=True, ensure_ascii=True, allow_nan=False)
+            return MARKER + encoded if len(encoded) <= MAX_DESCRIPTION_BYTES else None
+        except (ValueError, TypeError, AttributeError, KeyError):
+            # Unrepresentable API descriptions must not interrupt Hasura Action sync.
+            return None
   sync.py: |
     #!/usr/bin/env python3
     import base64
@@ -25,6 +204,7 @@ data:
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     import jwt
     from jwt import PyJWKClient, decode as jwt_decode
+    from mcp_tool_metadata import tool_metadata
 
     MANAGED_COMMENT = "managed-by=gravitee-hasura-sync"
     DEFAULT_OPT_IN_TAGS = "hasura"
@@ -487,7 +667,7 @@ data:
                 return spec
         return None
 
-    def build_actions(api, endpoint, spec, existing_names, action_roles):
+    def build_actions(api, endpoint, spec, existing_names, action_roles, mcp_apps=()):
         actions = []
         mapping = {}
         paths = spec.get("paths") or {}
@@ -508,6 +688,10 @@ data:
                     op_id = f"{method_lower}_{path}"
                 action_base = slugify(op_id)
                 action_name = unique_name(f"gravitee_{api_slug}_{action_base}", existing_names)
+                comment = f"{MANAGED_COMMENT} api={api_id} method={method_lower} path={path}"
+                descriptor = tool_metadata(api_slug, action_base, method_lower, spec, methods, details, mcp_apps)
+                if descriptor:
+                    comment += "\n" + descriptor
                 actions.append({
                     "name": action_name,
                     "definition": {
@@ -520,7 +704,7 @@ data:
                         "timeout": ACTION_TIMEOUT_SECONDS,
                     },
                     "permissions": [{"role": role} for role in action_roles],
-                    "comment": f"{MANAGED_COMMENT} api={api_id} method={method_lower} path={path}",
+                    "comment": comment,
                 })
                 mapping[action_name] = {
                     "method": method_lower.upper(),
@@ -716,7 +900,7 @@ data:
 
     def parse_managed_action_comment(comment):
         parsed = {}
-        for match in re.finditer(r"([A-Za-z_]+)=([^ ]+)", str(comment or "")):
+        for match in re.finditer(r"([A-Za-z_]+)=([^ ]+)", str(comment or "").partition("\n")[0]):
             parsed[match.group(1)] = match.group(2)
         return parsed
 
@@ -783,7 +967,10 @@ data:
                     action_roles = parse_multi_delimited(labels.get(ACTION_ROLES_LABEL_KEY, ""))
                     if not action_roles:
                         action_roles = ACTION_ALLOWED_ROLES
-                    new_actions, mapping = build_actions(api, endpoint, spec, existing_names, action_roles)
+                    new_actions, mapping = build_actions(
+                        api, endpoint, spec, existing_names, action_roles,
+                        parse_multi_delimited(labels.get("mcp.apps", "")),
+                    )
                     actions.extend(new_actions)
                     action_mapping.update(mapping)
                     continue
@@ -1967,7 +2154,7 @@ spec:
       labels:
         app: graphql-gravitee-sync
       annotations:
-        platform.suncoast.systems/restart-revision: "2026-07-28-platform-deploy-gravitee-auth"
+        platform.suncoast.systems/restart-revision: "2026-12-28-mcp-tool-metadata"
         reloader.stakater.com/auto: "true"
         platform.suncoast.systems/result-actions-route-revision: "v4"
         platform.suncoast.systems/account-device-routing-revision: "v1"

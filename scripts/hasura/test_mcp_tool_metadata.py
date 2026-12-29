@@ -46,6 +46,59 @@ class McpMetadataTest(unittest.TestCase):
         self.assertIsNone(describe("new_api", "fetch", "get", {}, {}, {}, []))
         self.assertIsNone(describe("research_api", "fetch", "get", {}, {}, {"x-suncoast-mcp": False}, []))
 
+    def test_generates_internal_tools_with_app_scope(self):
+        bindings = {
+            "cloud_billing_api": "getbillingsummary",
+            "directus_api": "createitemsplatformnotificationtemplates",
+            "platform_deploy_api": "canceloperation",
+            "platform_notification_api": "previewnotificationtemplate",
+            "runtime_status_api": "hasurafetchruntimestatus",
+            "vm_stats_api": "getstatssnapshot",
+        }
+        for api, action in bindings.items():
+            with self.subTest(api=api):
+                value = json.loads(describe(api, action, "get", {}, {}, {}, ()).removeprefix(prefix))
+                self.assertEqual(value["apps"], ["internal"])
+        for operation in ("getplatformdeploysecrets", "saveplatformdeploysecrets"):
+            self.assertIsNone(describe("platform_deploy_api", operation, "get", {}, {}, {}, ()))
+
+    def test_hasura_envelope_only_accepts_application_inputs(self):
+        operation = {
+            "requestBody": {"required": True, "content": {"application/json": {"schema": {
+                "type": "object", "properties": {
+                    "action": {"type": "object", "additionalProperties": True},
+                    "input": {"type": "object", "properties": {"system_id": {"type": "string"}}},
+                    "session_variables": {"type": "object", "additionalProperties": True},
+                },
+            }}}},
+        }
+        result = describe("vm_stats_api", "hasurafetchstats", "post", {}, {}, operation, (), "/hasura/actions/stats")
+        value = json.loads(result.removeprefix(prefix))["inputSchema"]
+        self.assertEqual(value["required"], ["body"])
+        self.assertEqual(list(value["properties"]["body"]["properties"]), ["input"])
+        self.assertEqual(value["properties"]["body"]["required"], ["input"])
+
+    def test_directus_patch_keeps_json_fields_and_uses_relationship_ids(self):
+        spec = {"components": {"schemas": {"Related": {
+            "type": "object", "x-collection": "related",
+            "properties": {"id": {"type": "string"}, "private_details": {"type": "string"}},
+        }}}}
+        schema = {"type": "object", "required": ["name"], "properties": {
+            "name": {"type": "string"},
+            "metadata": {"nullable": True},
+            "computed": {"type": "integer", "readOnly": True},
+            "related_id": {"oneOf": [
+                {"type": "string", "format": "uuid"}, {"$ref": "#/components/schemas/Related"},
+            ]},
+        }}
+        operation = {"requestBody": {"required": True, "content": {"application/json": {"schema": schema}}}}
+        result = describe("directus_api", "updatesingleitemsplatformapps", "patch", spec, {}, operation, (), "/items/platform_apps/{id}")
+        body = json.loads(result.removeprefix(prefix))["inputSchema"]["properties"]["body"]
+        self.assertNotIn("required", body)
+        self.assertEqual(body["properties"], {
+            "metadata": {}, "name": {"type": "string"}, "related_id": {"oneOf": [{"type": "string"}]},
+        })
+
     def test_publication_does_not_guess_auth_or_unsupported_schemas(self):
         operation = {"parameters": [{"in": "header", "name": "Authorization", "required": True, "schema": {"type": "string"}}]}
         self.assertIsNone(describe("research_api", "fetch", "get", {}, {}, operation, ()))

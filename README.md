@@ -449,13 +449,15 @@ production and preview. The caller's identity, MCP audience and GraphQL
 authorization remain environment-specific. For shared APIs, set
 `x-suncoast-mcp.apps` on the specific operations instead. If the API has an
 app binding, the operation can narrow it. Set `x-suncoast-mcp: false` to
-suppress the API or operation. The existing Research API
-and the three Internal app inventory operations have migration bindings in
-the manifest.
+suppress the API or operation. The manifest includes migration bindings for
+Signal's Research API and the Hasura Actions used by Internal's app management,
+notifications, billing, and system dashboards. Deployment credential management
+stays in the existing credential settings workflow.
 
 The generated inputs include JSON request bodies and declared path, query and
-app-context parameters. Unsupported descriptions are skipped individually and
-do not interrupt the regular Hasura Action sync. Existing unbound APIs keep
+app-context parameters. For Hasura-style endpoints, tools accept the declared
+application input while GraphQL supplies identity. Unsupported descriptions
+are skipped individually and do not interrupt the regular Hasura Action sync. Existing unbound APIs keep
 their current GraphQL behavior.
 
 ## License

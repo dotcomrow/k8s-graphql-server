@@ -25,12 +25,66 @@ data:
     # contracts from the same OpenAPI data as any newly registered application.
     EXISTING_BINDINGS = {
         "research_api": {"research": {"*"}},
+        "cloud_billing_api": {
+            "internal": {
+                "getbillingsummary",
+                "hasurafetchcloudbilling",
+                "listbillingservices",
+            },
+        },
         "directus_api": {
             "internal": {
-                "readitemsplatformapps",
+                "createitemsplatformappoperations",
+                "createitemsplatformapps",
+                "createitemsplatformnotificationcampaigns",
+                "createitemsplatformnotificationsenderprofiles",
+                "createitemsplatformnotificationtemplateassets",
+                "createitemsplatformnotificationtemplates",
+                "createitemsplatformorganizations",
+                "deletesingleitemsplatformapps",
+                "deletesingleitemsplatformnotificationtemplateassets",
+                "deletesingleitemsplatformnotificationtemplates",
                 "readitemsplatformappoperations",
                 "readitemsplatformappoperationsteps",
-            }
+                "readitemsplatformapps",
+                "readitemsplatformnotificationbrowsersubscriptions",
+                "readitemsplatformnotificationcampaigns",
+                "readitemsplatformnotificationsenderprofiles",
+                "readitemsplatformnotificationtemplateassets",
+                "readitemsplatformnotificationtemplates",
+                "readitemsplatformnotificationthemes",
+                "readitemsplatformorganizations",
+                "updatesingleitemsplatformapps",
+                "updatesingleitemsplatformnotificationcampaigns",
+                "updatesingleitemsplatformnotificationsenderprofiles",
+                "updatesingleitemsplatformnotificationtemplateassets",
+                "updatesingleitemsplatformnotificationtemplates",
+                "updatesingleitemsplatformorganizations",
+            },
+        },
+        "platform_deploy_api": {"internal": {"canceloperation"}},
+        "platform_notification_api": {
+            "internal": {
+                "browsebrowsersubscriptions",
+                "getbrowsersubscriptionstats",
+                "previewnotificationtemplate",
+                "searchbrowsersubscriptions",
+                "setbrowsersubscriptionrouting",
+                "setpreferredbrowsersubscription",
+            },
+        },
+        "runtime_status_api": {"internal": {"hasurafetchruntimestatus"}},
+        "vm_stats_api": {
+            "internal": {
+                "getservicelogs",
+                "getstats",
+                "getstatsbysection",
+                "getstatssnapshot",
+                "getstatssnapshotbysection",
+                "hasurafetchstats",
+                "healthz",
+                "liststatscollectors",
+            },
         },
     }
 
@@ -54,7 +108,7 @@ data:
         return target
 
 
-    def schema_projection(spec, value, depth=0):
+    def schema_projection(spec, value, depth=0, *, request_body=False, partial=False):
         if depth > 12:
             raise ValueError("Schema nesting limit reached")
         source = reference(spec, value, "schemas")
@@ -63,8 +117,26 @@ data:
             alternatives = source[composition]
             if not isinstance(alternatives, list) or not 1 <= len(alternatives) <= 12:
                 raise ValueError("Invalid schema variants")
-            return {composition: [schema_projection(spec, item, depth + 1) for item in alternatives]}
+            if request_body and depth > 0 and any(reference(spec, item, "schemas").get("x-collection") for item in alternatives):
+                identifiers = [
+                    item for item in alternatives
+                    if reference(spec, item, "schemas").get("type") in ("string", "integer", "null")
+                ]
+                if identifiers:
+                    # App writes reference related Directus records by ID.
+                    # The broader response schema also expands those records.
+                    alternatives = identifiers
+            return {composition: [
+                schema_projection(spec, item, depth + 1, request_body=request_body, partial=partial)
+                for item in alternatives
+            ]}
         schema_type = source.get("type", "object" if "properties" in source else None)
+        if request_body and schema_type in (None, "json") and set(source) <= {
+            "type", "format", "description", "nullable", "title", "example", "examples", "default",
+        }:
+            # Directus publishes JSON-valued fields without a primitive type.
+            # This applies only inside a request body of an already bound Action.
+            return {"description": text(source.get("description"), 240)} if source.get("description") else {}
         allowed_types = {"object", "array", "string", "integer", "number", "boolean", "null"}
         types = schema_type if isinstance(schema_type, list) else [schema_type]
         if not all(isinstance(kind, str) and kind in allowed_types for kind in types):
@@ -77,23 +149,25 @@ data:
             if not isinstance(properties, dict) or len(properties) > 80 or RESERVED_PROPERTIES.intersection(properties):
                 raise ValueError("Invalid object fields")
             result["properties"] = {
-                name: schema_projection(spec, child, depth + 1)
+                name: schema_projection(spec, child, depth + 1, request_body=request_body)
                 for name, child in properties.items()
+                if not (request_body and reference(spec, child, "schemas").get("readOnly") is True)
             }
             additional = source.get("additionalProperties", False)
-            if additional is True and not properties:
-                # Free-form objects are intentionally omitted from the MCP interface.
-                raise ValueError("A typed object schema is required")
             result["additionalProperties"] = (
-                schema_projection(spec, additional, depth + 1) if isinstance(additional, dict) else False
+                schema_projection(spec, additional, depth + 1, request_body=request_body)
+                if isinstance(additional, dict) else additional is True and request_body
             )
+            if result["additionalProperties"]:
+                result["propertyNames"] = {"not": {"enum": sorted(RESERVED_PROPERTIES)}}
             required = source.get("required", [])
             if not isinstance(required, list) or any(not isinstance(name, str) or name not in properties for name in required):
                 raise ValueError("Invalid required fields")
-            if required:
+            required = [name for name in required if name in result["properties"]]
+            if required and not partial:
                 result["required"] = required
         if "array" in types:
-            result["items"] = schema_projection(spec, source.get("items"), depth + 1)
+            result["items"] = schema_projection(spec, source.get("items"), depth + 1, request_body=request_body)
         for key in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "minLength", "maxLength", "minItems", "maxItems"):
             bound = source.get(key)
             if type(bound) in (int, float):
@@ -120,7 +194,22 @@ data:
         return {app for app in extension["apps"] if isinstance(app, str) and APP_KEY.fullmatch(app)}
 
 
-    def tool_metadata(api_slug, action_base, method, spec, path_item, operation, api_apps):
+    def request_body_schema(spec, request_body, path, method):
+        raw = request_body.get("content", {}).get("application/json", {}).get("schema")
+        resolved = reference(spec, raw, "schemas")
+        properties = resolved.get("properties")
+        if path.startswith("/hasura/actions/") and isinstance(properties, dict) and "input" in properties:
+            envelope_fields = {"action", "input", "request_query", "session_variables"}
+            if properties.keys() <= envelope_fields and set(resolved.get("required", [])) <= {"input"}:
+                # The upstream reads the application input. The caller's identity
+                # comes from the real GraphQL session and forwarded credential.
+                return object_schema({
+                    "input": schema_projection(spec, properties["input"], request_body=True),
+                }, {"input"})
+        return schema_projection(spec, resolved, request_body=True, partial=method == "patch")
+
+
+    def tool_metadata(api_slug, action_base, method, spec, path_item, operation, api_apps, path=""):
         if method not in SUPPORTED_METHODS or not isinstance(operation, dict):
             return None
         api_extension = spec.get("x-suncoast-mcp")
@@ -177,9 +266,7 @@ data:
             required_groups = {key for key, names in required.items() if names}
             if operation.get("requestBody"):
                 request_body = reference(spec, operation["requestBody"], "requestBodies")
-                fields["body"] = schema_projection(
-                    spec, request_body.get("content", {}).get("application/json", {}).get("schema")
-                )
+                fields["body"] = request_body_schema(spec, request_body, path, method)
                 if request_body.get("required"):
                     required_groups.add("body")
             descriptor = {
@@ -695,7 +782,7 @@ data:
                 action_base = slugify(op_id)
                 action_name = unique_name(f"gravitee_{api_slug}_{action_base}", existing_names)
                 comment = f"{MANAGED_COMMENT} api={api_id} method={method_lower} path={path}"
-                descriptor = tool_metadata(api_slug, action_base, method_lower, spec, methods, details, mcp_apps)
+                descriptor = tool_metadata(api_slug, action_base, method_lower, spec, methods, details, mcp_apps, path)
                 if descriptor:
                     comment += "\n" + descriptor
                 actions.append({

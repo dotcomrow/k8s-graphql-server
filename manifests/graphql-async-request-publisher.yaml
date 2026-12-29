@@ -829,33 +829,67 @@ data:
       registry_production_promotion = registry_operation == "platform.registry.mfe.promote-production"
       registry_write = registry_production_promotion
       operation_authorization = None
-      store_release = (
-        handler_name.lower() == "platform-operation-worker"
-        and operation_name.lower() == "platform.app.android-release"
-      )
-      if store_release:
-        if active_role != "user":
-          raise RequestError(403, "Preview store releases require a signed-in Internal account")
-        if not isinstance(payload, dict) or set(payload) not in ({"app_id", "mode"}, {"app_id", "mode", "store"}):
-          raise RequestError(400, "invalid Preview store release payload")
-        store = payload.get("store", "android")
-        if store not in ("android", "ios", "macos", "windows"):
-          raise RequestError(400, "invalid Preview store target")
-        app_id = payload.get("app_id")
+      release_operation = operation_name.lower()
+      store_release = release_operation in ("platform.app.android-release", "platform.app.native-release")
+      mfe_release = release_operation == "platform.registry.mfe.release"
+      if store_release or mfe_release:
+        if handler_name.lower() != "platform-operation-worker" or active_role != "user":
+          raise RequestError(403, "Release operations require a signed-in Internal account")
+        if not isinstance(payload, dict):
+          raise RequestError(400, "Invalid release request")
         try:
-          if str(uuid.UUID(app_id)) != app_id or str(uuid.UUID(request_id)) != request_id:
+          if str(uuid.UUID(request_id)) != request_id:
             raise ValueError()
         except (AttributeError, ValueError, TypeError):
-          raise RequestError(400, "Preview store releases require UUID app and request identifiers") from None
-        modes = ("list", "build", "sign", "upload") if store in ("android", "ios") else ("list", "build")
-        if payload.get("mode") not in modes:
-          raise RequestError(400, "invalid Preview store release action")
-        protected_identity_decision(request_headers, client_id, "internal-store-release", "platform.app.android-release")
+          raise RequestError(400, "Release operations require canonical UUID request identifiers") from None
+        if mfe_release:
+          module = payload.get("module_key")
+          mode = payload.get("mode")
+          if not isinstance(module, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", module):
+            raise RequestError(400, "A managed MFE key is required")
+          fields = {"module_key", "mode"}
+          if mode == "rollout":
+            fields |= {"run_id", "destination"}
+            if (type(payload.get("run_id")) is not int or not 0 < payload["run_id"] <= 9007199254740991
+                or payload.get("destination") not in ("preview", "both")):
+              raise RequestError(400, "Select a Publish run and its rollout destinations")
+          elif mode not in ("list", "publish"):
+            raise RequestError(400, "Invalid MFE release action")
+          if set(payload) != fields:
+            raise RequestError(400, "Invalid MFE release payload")
+          protected_identity_decision(request_headers, client_id, "internal-mfe-release", release_operation)
+          operation_type = "internal.platform.registry.mfe.release"
+        else:
+          app_id = payload.get("app_id")
+          try:
+            if str(uuid.UUID(app_id)) != app_id:
+              raise ValueError()
+          except (AttributeError, ValueError, TypeError):
+            raise RequestError(400, "A canonical managed app identifier is required") from None
+          store = payload.get("store")
+          mode = payload.get("mode")
+          native = release_operation == "platform.app.native-release"
+          expected = {"app_id", "mode", "channel"} if native else {"app_id", "mode"}
+          batch = mode in ("batch", "production-batch")
+          if (set(payload) not in (expected, expected | {"store"})
+              or (native and payload.get("channel") not in ("preview", "production"))
+              or (native and batch and "store" in payload)
+              or (native and mode in ("production-batch", "publish-production") and payload.get("channel") != "production")
+              or (store is None and native and mode != "list" and not batch)
+              or store not in (None, "android", "ios", "macos", "windows")):
+            raise RequestError(400, "Invalid native store release payload")
+          modes = ("list", "build", "sign", "upload") if native or store in (None, "android", "ios") else ("list", "build")
+          if native:
+            modes += ("batch", "production-batch", "testflight", "publish-production")
+          if mode not in modes:
+            raise RequestError(400, "Invalid native store release action")
+          protected_identity_decision(request_headers, client_id, "internal-store-release", release_operation)
+          operation_type = "internal.platform.app-native-release" if native else "internal.platform.app-android-release"
         handler_name = "platform-operation-worker"
-        operation_name = "platform.app.android-release"
+        operation_name = release_operation
         expires_at = min(expires_at, submitted_at + timedelta(minutes=5))
         metadata = {
-          "operation_type": "internal.platform.app-android-release",
+          "operation_type": operation_type,
           "operation_version": "1.0.0",
           "max_attempts": 1,
         }
@@ -934,8 +968,8 @@ data:
       if input_data.get("not_before") is not None and not_before is None:
         raise RequestError(400, "not_before must be an ISO timestamp")
       if not_before is not None:
-        if store_release:
-          raise RequestError(400, "Android store releases cannot be scheduled")
+        if store_release or mfe_release:
+          raise RequestError(400, "Release operations cannot be scheduled")
         if registry_read or registry_write:
           raise RequestError(400, "Registry operations cannot be scheduled")
       if not_before is not None and not_before >= expires_at:

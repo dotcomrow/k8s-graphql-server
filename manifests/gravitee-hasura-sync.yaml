@@ -1402,7 +1402,12 @@ data:
     PROTECTED_ROUTES = json.loads(os.environ.get("GRAPHQL_PROTECTED_OPERATION_ROUTES", "{}")).get("routes", {})
     PROTECTED_ROUTES["internal-store-release"] = {
         "issuer_scope": "internal",
-        "operation": "platform.app.android-release",
+        "operations": ["platform.app.android-release", "platform.app.native-release"],
+    }
+    PROTECTED_ROUTES["internal-mfe-release"] = {
+        "issuer_scope": "internal",
+        "operation": "platform.registry.mfe.release",
+        "required_keycloak_role": "mfe-registry-access",
     }
     PROTECTED_ROUTES["internal-registry-read"] = {
         "issuer_scope": "internal",

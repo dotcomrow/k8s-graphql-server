@@ -350,6 +350,22 @@ data:
           body,
           120,
         )
+      if operation in ("platform.app.native-release", "platform.registry.mfe.release"):
+        if operation == "platform.app.native-release":
+          app_id = str(payload.get("app_id") or "").strip()
+          if not app_id:
+            raise OperationError("INVALID_PLATFORM_APP", "app_id is required")
+          path = f"/internal/apps/{urllib.parse.quote(app_id, safe='')}/native-release"
+          body = {key: payload[key] for key in ("mode", "channel", "store") if key in payload}
+          body["request_id"] = request_id
+        else:
+          path = "/internal/mfe-release"
+          body = payload
+        try:
+          return http_json(PLATFORM_DEPLOY_URL + path, tokens["deploy"], body, 70)
+        except OperationError as error:
+          error.retryable = False
+          raise
       if operation == "platform.app.android-release":
         app_id = str(payload.get("app_id") or "").strip()
         mode = payload.get("mode")

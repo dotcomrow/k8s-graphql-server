@@ -60,6 +60,9 @@ data:
     REGISTRY_ORIGIN = "https://cloudflare-mfe-module-registry-service.suncoast.systems"
     REGISTRY_USER_AGENT = "suncoast-graphql-platform-operation-worker/1.0"
     REGISTRY_RESPONSE_LIMIT = 256 * 1024
+    KEYCLOAK_INVENTORY_ORIGIN = os.environ.get("KEYCLOAK_INVENTORY_ORIGIN", "").rstrip("/")
+    KEYCLOAK_INVENTORY_CLIENT = os.environ.get("KEYCLOAK_INVENTORY_CLIENT", "")
+    KEYCLOAK_INVENTORY_SECRET = "/vault/secrets/keycloak-account-inventory-secret"
     REGISTRY_HISTORY_RESPONSE_LIMIT = 2 * 1024 * 1024
     REGISTRY_COLLECTIONS = {
       "auth-apps": (
@@ -172,8 +175,62 @@ data:
       def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
+    def read_keycloak_app_accounts(payload):
+      realm = payload.get("filter")
+      limit = payload.get("limit", 20)
+      offset = payload.get("offset", 0)
+      if (realm not in ("internal", "external") or type(limit) is not int or not 1 <= limit <= 25
+          or type(offset) is not int or not 0 <= offset <= 50000 or payload.get("query", "")):
+        raise OperationError("INVALID_KEYCLOAK_INVENTORY", "Invalid Keycloak inventory page")
+
+      def request(path, headers, data=None):
+        req = urllib.request.Request(KEYCLOAK_INVENTORY_ORIGIN + path, data=data, headers=headers)
+        with urllib.request.build_opener(NoRegistryRedirect()).open(req, timeout=8) as response:
+          raw = response.read(REGISTRY_RESPONSE_LIMIT + 1)
+        if len(raw) > REGISTRY_RESPONSE_LIMIT:
+          raise ValueError("response size limit")
+        return json.loads(raw)
+
+      try:
+        with open(KEYCLOAK_INVENTORY_SECRET, encoding="utf-8") as handle:
+          secret = handle.read().strip()
+        if not secret:
+          raise ValueError("missing credential")
+        token = request(f"/realms/{realm}/protocol/openid-connect/token", {
+          "Accept": "application/json",
+          "Content-Type": "application/x-www-form-urlencoded",
+        }, urllib.parse.urlencode({
+          "grant_type": "client_credentials", "client_id": KEYCLOAK_INVENTORY_CLIENT, "client_secret": secret,
+        }).encode())["access_token"]
+        params = urllib.parse.urlencode({"first": offset, "max": limit})
+        page = request(f"/realms/{realm}/suncoast-app-accounts/clients?{params}", {
+          "Accept": "application/json", "Authorization": f"Bearer {token}",
+        })
+        rows = page["items"]
+        if (not isinstance(rows, list) or len(rows) > limit or type(page.get("has_more")) is not bool
+            or any(not isinstance(row, dict) or not isinstance(row.get("client_id"), str)
+                   or not row["client_id"] or len(row["client_id"]) > 255 for row in rows)):
+          raise ValueError("invalid client page")
+        return {
+          "items": [{
+            "client_id": row["client_id"],
+            "display_name": str(row.get("display_name") or "")[:255],
+            "protocol": str(row.get("protocol") or "")[:32],
+            "enabled": row.get("enabled") is True,
+            "public_client": row.get("public_client") is True,
+            "service_account_enabled": row.get("service_account_enabled") is True,
+          } for row in rows],
+          "has_more": page["has_more"],
+        }
+      except (OSError, ValueError, KeyError, TypeError):
+        raise OperationError(
+          "KEYCLOAK_INVENTORY_UNAVAILABLE", "The Keycloak app account inventory is unavailable", retryable=True,
+        ) from None
+
     def read_registry_inventory(payload):
       collection = payload.get("collection")
+      if collection == "keycloak-app-accounts":
+        return read_keycloak_app_accounts(payload)
       if not isinstance(collection, str) or collection not in REGISTRY_COLLECTIONS:
         raise OperationError("INVALID_REGISTRY_INVENTORY", "Unknown registry collection")
       path, filter_key, filters, fields = REGISTRY_COLLECTIONS[collection]
@@ -544,6 +601,9 @@ spec:
         vault.hashicorp.com/agent-inject-secret-platform-notification-token: "secret/data/platform-notification-service/clients/graphql-platform-operation-worker"
         vault.hashicorp.com/agent-inject-template-platform-notification-token: |
           {{- with secret "secret/data/platform-notification-service/clients/graphql-platform-operation-worker" -}}{{ .Data.data.token }}{{- end }}
+        vault.hashicorp.com/agent-inject-secret-keycloak-account-inventory-secret: "secret/data/keycloak-client-secret-app-account-inventory"
+        vault.hashicorp.com/agent-inject-template-keycloak-account-inventory-secret: |
+          {{- with secret "secret/data/keycloak-client-secret-app-account-inventory" -}}{{ .Data.data.value }}{{- end -}}
         vault.hashicorp.com/agent-inject-secret-runtime-status-token: "secret/data/runtime-status-service"
         vault.hashicorp.com/agent-inject-template-runtime-status-token: |
           {{- with secret "secret/data/runtime-status-service" -}}{{ .Data.data.token }}{{- end }}
@@ -569,6 +629,8 @@ spec:
             - { name: RESPONSE_TOPIC, value: "graphql.async.responses.v1" }
             - { name: CONSUMER_GROUP, value: "graphql-operation-platform-worker-v1" }
             - { name: HANDLER, value: "platform-operation-worker" }
+            - { name: KEYCLOAK_INVENTORY_ORIGIN, value: "http://keycloak.keycloak.svc.cluster.local:8080" }
+            - { name: KEYCLOAK_INVENTORY_CLIENT, value: "keycloak-app-account-inventory" }
           command: ["/bin/sh", "-ec"]
           args:
             - |

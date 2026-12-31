@@ -513,6 +513,7 @@ spec:
               path "secret/data/platform-deploy-service" { capabilities = ["read"] }
               path "secret/data/platform-notification-service/clients/graphql-platform-operation-worker" { capabilities = ["read"] }
               path "secret/data/runtime-status-service" { capabilities = ["read"] }
+              path "secret/data/keycloak-client-secret-app-account-inventory" { capabilities = ["read"] }
               EOF
 
               vault write auth/${AUTH_PATH}/role/graphql-platform-operation-worker \
